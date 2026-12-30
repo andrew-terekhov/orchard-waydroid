@@ -10,6 +10,7 @@ Nothing else on the phone is affected.
 
 ## Android does not boot
 
+- Restart it once: `waydroid session stop`, then open an app.
 - `sudo ./androidctl install` again from the release directory repairs changed files.
 - `grep binder /proc/filesystems` empty: `sudo androidctl start`.
 - Still nothing: attach `sudo waydroid logcat` output and `androidctl status` to an issue. Logs can contain account and

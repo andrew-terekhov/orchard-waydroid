@@ -34,4 +34,5 @@ in `build/`, and adds the kernel's build id to `installer/kernels.txt`. Then mak
 | `binder/test/run.sh RELEASE` | the module in QEMU: transactions, fd passing, reclaim, process death |
 | `python3 tools/test_proxy.py` | the mDNS proxy's filter |
 | `bench/bench.sh up`, `bench/rotate-bench.sh` | on the phone: Android on an invisible second labwc. Needs adb. Try graphics changes there first; a compositor crash on the real screen closes everything |
+| `mesa/gbm-wrapper/racetest.cpp` | on the phone: the allocator library under four threads |
 | `mesa/vktest.c` | Vulkan through a gralloc buffer, for both ways Android binds one |

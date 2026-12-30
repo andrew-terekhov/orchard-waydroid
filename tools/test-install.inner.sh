@@ -45,7 +45,7 @@ check "services.jar as built" test "$(sum $O/system/framework/services.jar)" = 2
 check "profile as built" test "$(sum $O/system/framework/services.jar.prof)" = e0aa600065aed9667997ea8b5e3e15ab90a33dd1b29af51f9b3bdd10a237491a
 check "waydroid-init as tested on the phone" test "$(sum $O/vendor/bin/waydroid-init)" = 081a001ab7acf89665f50c3165df19a0abab56fb905fc96c04a9221331413963
 check "init.waydroid.rc as tested on the phone" test "$(sum $O/system/etc/init/init.waydroid.rc)" = 54c965dadfb96271157a96b6b27482cf4001dfd0f62f97eff1b6a273d9098334
-check "Mesa and shim in place" test -s $O/vendor/lib64/hw/vulkan.asahi.so -a -s $O/vendor/lib64/libhwcshim.so
+check "Mesa and shim in place" test -s $O/vendor/lib64/hw/vulkan.asahi.so -a -s $O/vendor/lib64/libhwcshim.so -a -s $O/vendor/lib64/libgbm_mesa_wrapper.so
 check "Google hidden" test -c $O/system/product/priv-app/GmsCore
 check "properties written" grep -q '^debug.hwui.renderer = skiagl' /var/lib/waydroid/waydroid.cfg
 check "GPU choice written" grep -q vulkan=asahi /home/phone/.local/share/waydroid/data/misc/waydroid_settings

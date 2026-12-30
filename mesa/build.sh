@@ -34,5 +34,9 @@ strip() { "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-stri
 strip libEGL.so egl/libEGL_mesa.so; strip libGLESv1_CM.so egl/libGLESv1_CM_mesa.so; strip libGLESv2.so egl/libGLESv2_mesa.so
 strip libgallium_dri.so libgallium_dri.so; strip libgbm_mesa.so libgbm_mesa.so; strip gbm/dri_gbm.so dri_gbm.so
 strip libvulkan_asahi.so hw/vulkan.asahi.so
+# The image's allocator reaches Mesa through this library; its own copy has a race.
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang++" -std=c++20 -O2 -w -fPIC -shared -s \
+	-static-libstdc++ -fvisibility=hidden -I"$B/src/src/gbm/main" -I"$B/src/include/drm-uapi" "$M/gbm-wrapper/gbm_mesa_wrapper.cpp" \
+	-o "$L/libgbm_mesa_wrapper.so" -Wl,-soname,libgbm_mesa_wrapper.so -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL "$L/libgbm_mesa.so" -llog
 tar -C "$O" --sort=name --owner=0 --group=0 --mtime=@0 -cf - vendor | zstd -19 -T0 -q -f -o "$R/build/mesa-overlay.tar.zst"
 ls -l "$R/build/mesa-overlay.tar.zst"

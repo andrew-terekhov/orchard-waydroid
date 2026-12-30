@@ -7,6 +7,7 @@ HLM319 for Asahi Linux. These parts make it work on an iPhone XR:
 |---|---|
 | `binder/` | Linux 7.4 removed the C Binder driver. This is that driver as a module. It finds 13 kernel symbols that are not exported through `kallsyms_lookup_name`, whose address the loader passes and the module checks. Loaded only on listed kernel builds, because structures must match exactly |
 | `mesa/` | The image's Mesa supports G13 and later GPUs. Orchard's Mesa supports the A12's G11; here it is built for Android, with `VK_ANDROID_native_buffer` added to Honeykrisp so that apps can use Vulkan |
+| `mesa/gbm-wrapper/` | The library between the image's buffer allocator and Mesa, rebuilt with a lock. The image's copy has a race between four threads: now and then the allocator crashed during boot and Android's interface kept restarting |
 | `framework/` | Waydroid's hwcomposer finds app windows by surface names like `TID:<task>#<package>/<window>`. This image does not write them. One method in `services.jar` is changed; the release has only the difference |
 | `hwcshim/` | A library preloaded into hwcomposer, see below |
 | `installer/androidctl` | Installs through Waydroid's overlay directory; the image files stay as they are |
