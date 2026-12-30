@@ -114,5 +114,17 @@ int main() {
     ok("touch pipe replaced, old one closed", at<int>(disp, 0xf0) == -1 && !stat(touch, &after) && S_ISFIFO(after.st_mode) && after.st_ino != before.st_ino && fcntl(wr, F_GETFD) == -1);
     int n = 0; for (int k = 0; k < 20; k++) { send(app, k & 1 ? 414 : 896, k & 1 ? 896 : 414); usleep(400000); n += size(k & 1 ? 828 : 1792, k & 1 ? 1792 : 828); }
     ok("20 turns, every size right", n == 20 && hotplugs == 20);
+
+    // Layers whose buffer is gone must be refused before hwcomposer touches them (a real call would crash on this device).
+    auto apply = (int (*)(void *, void *, size_t, void *))sym(RTLD_DEFAULT, "_Z25apply_hwc_layer_to_windowP30waydroid_hwc_composer_device_1P11hwc_layer_1mP6window");
+    auto handle_new = (int *(*)(int, int))sym(RTLD_DEFAULT, "native_handle_create");
+    auto handle_free = (int (*)(int *))sym(RTLD_DEFAULT, "native_handle_delete");
+    char layer[0x78] = {}; at<int>(layer, 0) = 1; at<int>(layer, 0x50) = -1;
+    ok("layer without a buffer is left out", apply(nullptr, layer, 0, nullptr) == -1);
+    int *h = handle_new(1, 0); h[3] = 999; at<void *>(layer, 0x10) = h;
+    int fence = dup(0); at<int>(layer, 0x50) = fence;
+    ok("layer with a closed descriptor is left out, fence closed", apply(nullptr, layer, 0, nullptr) == -1 && fcntl(fence, F_GETFD) == -1);
+    h[3] = 0; at<int>(layer, 0x50) = -1; handle_free(h);
+    ok("layer with a freed buffer is left out", apply(nullptr, layer, 0, nullptr) == -1);
     puts(bad ? "FAILED" : "ALL PASS"); _exit(bad);
 }

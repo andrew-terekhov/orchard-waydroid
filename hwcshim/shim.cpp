@@ -10,6 +10,9 @@
 //    display, so Android keeps the size it started with. After a rotation or a fullscreen toggle Android gets the new size
 //    (what upstream does in both libraries). Offsets are for this image, checked by build id.
 //    persist.waydroid.hwcshim_resize=0 turns this off.
+// 5. After a size change hwcomposer drops its Wayland buffers and makes them again from the handles of the last frame, some of
+//    which Android has freed by then. Duplicating a closed descriptor fails, libwayland takes that for a dead connection and
+//    hwcomposer aborts; a null handle crashes it. Such a layer is left out of the frame, the next frame brings its new buffer.
 // It also logs why the Wayland connection died (hwcomposer aborts without saying). With the property
 // persist.waydroid.hwcshim_debug=1 the whole Wayland exchange goes to /data/misc/hwcshim.log.
 #include <android/log.h>
@@ -30,6 +33,7 @@
 #include <unistd.h>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #define LOG(f, ...) (__android_log_print(ANDROID_LOG_INFO, "hwcshim", f __VA_OPT__(,) __VA_ARGS__), dprintf(2, "hwcshim: " f "\n" __VA_OPT__(,) __VA_ARGS__))
 #define EXPORT extern "C" __attribute__((visibility("default")))
@@ -172,6 +176,66 @@ __attribute__((constructor)) static void init() {
     dup2(fd, 2);
     close(fd);
     setenv("WAYLAND_DEBUG", "client", 1);
+}
+
+namespace handles {
+struct Handle { int version, fds, ints, data[]; };  // native_handle_t
+static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+static std::set<const Handle *> &freed() { static auto *s = new std::set<const Handle *>; return *s; }
+
+static void note(const Handle *h, bool is_freed) {
+    if (!h) return;
+    pthread_mutex_lock(&m);
+    if (is_freed) freed().insert(h); else freed().erase(h);
+    pthread_mutex_unlock(&m);
+}
+
+static const char *problem(const Handle *h) {
+    if (!h) return "no buffer";
+    pthread_mutex_lock(&m);
+    bool gone = freed().count(h);
+    pthread_mutex_unlock(&m);
+    if (gone) return "a freed buffer";
+    return h->fds > 0 && fcntl(h->data[0], F_GETFD) < 0 ? "a closed descriptor" : nullptr;
+}
+}  // namespace handles
+
+EXPORT handles::Handle *native_handle_create(int fds, int ints) {
+    static auto real = (handles::Handle *(*)(int, int))next_sym("libcutils.so", "native_handle_create");
+    auto *h = real(fds, ints);
+    handles::note(h, false);
+    return h;
+}
+EXPORT handles::Handle *native_handle_clone(const handles::Handle *from) {
+    static auto real = (handles::Handle *(*)(const handles::Handle *))next_sym("libcutils.so", "native_handle_clone");
+    auto *h = real(from);
+    handles::note(h, false);
+    return h;
+}
+EXPORT int native_handle_close(const handles::Handle *h) {
+    static auto real = (int (*)(const handles::Handle *))next_sym("libcutils.so", "native_handle_close");
+    handles::note(h, true);
+    return real(h);
+}
+EXPORT int native_handle_delete(handles::Handle *h) {
+    static auto real = (int (*)(handles::Handle *))next_sym("libcutils.so", "native_handle_delete");
+    handles::note(h, true);
+    return real(h);
+}
+
+struct HwcLayer { int32_t type; uint32_t hints, flags; const handles::Handle *handle; char opaque[0x38]; int acquire_fence, release_fence; };
+static_assert(offsetof(HwcLayer, handle) == 0x10 && offsetof(HwcLayer, acquire_fence) == 0x50);
+#define APPLY "_Z25apply_hwc_layer_to_windowP30waydroid_hwc_composer_device_1P11hwc_layer_1mP6window"
+EXPORT int apply_layer(void *device, HwcLayer *layer, size_t index, void *window) asm(APPLY);
+int apply_layer(void *device, HwcLayer *layer, size_t index, void *window) {
+    static auto real = (int (*)(void *, HwcLayer *, size_t, void *))next_sym("hwcomposer.waydroid.so", APPLY);
+    const char *why = handles::problem(layer->handle);
+    if (!why) return real(device, layer, index, window);
+    static unsigned skipped;
+    if (skipped++ < 20 || skipped % 1000 == 0) LOG("layer %zu (type %d) has %s, left out; %u so far", index, layer->type, why, skipped);
+    // As hwcomposer does with a layer it cannot show.
+    if (layer->acquire_fence != -1) close(layer->acquire_fence);
+    return -1;
 }
 
 struct wl_message { const char *name, *signature; const void *types; };

@@ -26,3 +26,6 @@ in `waydroid_settings`. Google packages are hidden with whiteouts.
 4. The image's hwcomposer keeps the size it started with. The shim gives Android the new size after a rotation or a full
    screen toggle, by setting the display mode between two frames and reporting a hotplug. It uses offsets of two exact
    library builds, checked by build id, and stays off otherwise.
+5. After a size change hwcomposer makes its Wayland buffers again from the handles of the last frame, some of which Android
+   has freed by then. libwayland then fails with `EBADF`, hwcomposer aborts and Android's graphics restart. The shim keeps
+   track of freed handles and leaves such a layer out of that frame.

@@ -2,5 +2,5 @@
 # Added by tools/add-kernel.sh, which builds the module from that release's own source and configuration.
 85b57405e083716edd4b7afd6f5371dda30bfd17 dev-20261229.0129 (run on a phone)
 b734e2926fba6c82f6ac6da9353f9ebd8eff9ecc dev-20261229.1645
-c19234b357dfcb9eb9ab9fd9597ce58d748ebee7 dev-20261229.2112
+c19234b357dfcb9eb9ab9fd9597ce58d748ebee7 dev-20261229.2112, also package 20261230.0306 (run on a phone)
 184b77a283621fcd2072076dab273fd4b4ef8dc0 v0.4.6
