@@ -7,6 +7,16 @@ no second kernel. It packages what [Waydroid](https://waydro.id) needs on this p
 **Alpha.** Developed and tested on one iPhone XR with Omarchy (labwc). It loads a kernel module and needs root.
 Unofficial: not connected with Orchard, Waydroid, LineageOS, Google or Apple.
 
+<p align="center">
+  <img src="docs/images/about.png" width="24%" alt="About phone: Apple iPhone XR, Android 16">
+  <img src="docs/images/settings.png" width="24%" alt="Android settings">
+  <img src="docs/images/calc.png" width="24%" alt="Calculator">
+  <img src="docs/images/fdroid.png" width="24%" alt="F-Droid">
+</p>
+<p align="center">
+  <img src="docs/images/ppsspp-land.png" width="97%" alt="PPSSPP in landscape">
+</p>
+
 ## What works
 
 | | |
