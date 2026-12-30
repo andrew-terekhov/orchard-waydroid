@@ -1,7 +1,8 @@
 # Written to [properties] in /var/lib/waydroid/waydroid.cfg by androidctl.
 
-# One Wayland window per Android app.
-persist.waydroid.multi_windows=true
+# One Wayland window per Android app, with Android's own bars and keyboard inside. "true" would mean several apps on
+# the screen at once: apps lose their window when another one opens.
+persist.waydroid.multi_windows=false
 # HWUI cannot use Vulkan here: it wants two queues, the driver has one. Apps can.
 debug.hwui.renderer=skiagl
 debug.renderengine.backend=skiaglthreaded

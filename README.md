@@ -23,13 +23,13 @@ Unofficial: not connected with Orchard, Waydroid, LineageOS, Google or Apple.
 |---|---|
 | Android | LineageOS 23.2, 16 KiB pages, no Google services, boots in about 18 s |
 | Graphics | OpenGL ES 3.2 and Vulkan 1.3 on the A12's GPU |
-| Windows | one window per app, full screen, rotation, touch |
+| Windows | one window per app, several at once, full screen, rotation, touch; Android's Home and Overview buttons work with the desktop |
 | Sound | playback and microphone |
 | Apps | any arm64 APK that does not need Google services: F-Droid, Organic Maps, PPSSPP |
 | Network | internet access; [ports and AirPlay](docs/network.md) reachable from Wi-Fi when you allow it |
 | Idle cost | no measurable extra power, about 700 MB of RAM ([numbers](docs/limitations.md)) |
 
-Not there: camera, hardware video decoding, more than one app window at a time, 32-bit apps, Google Play.
+Not there: camera, hardware video decoding, more than one live app at a time, 32-bit apps, Google Play.
 See [limitations](docs/limitations.md).
 
 ## Install

@@ -4,7 +4,10 @@
 - **Tied to kernel builds.** Linux 7.4 dropped the C Binder driver and Orchard builds without Rust, so there is no
   Rust Binder either. This project brings the C driver back as a module for listed kernels. The lasting solution is Rust
   Binder in Orchard's kernel.
-- **One app window at a time.** Free-form windows do not show, and they would keep every app running.
+- **One app runs in front at a time.** Several apps can have windows, but only the active one is live, the others show their
+  last picture. Android may not freeze while any of its windows is open, minimized ones too; the power this costs was not
+  measured.
+- **Navigation buttons** are not drawn in landscape. Home and Overview need labwc.
 - **Video is decoded on the CPU.** 720p plays; it costs power.
 - **Vulkan** works in apps, not for Android's own interface.
 - **No Google services**, no 32-bit apps, no Bluetooth, no phone functions.
@@ -22,4 +25,4 @@ Whole phone, on battery, screen on at the same brightness, averages of 15-20 s (
 | Calculator open, idle | 1397 mW | 991 MB | not measured |
 | 720p30 H.264 video | 2302 mW | 963 MB | not measured |
 
-Not measured: screen off, long runs, games.
+Measured with 0.1.0-alpha. Not measured: screen off, long runs, games, several windows.

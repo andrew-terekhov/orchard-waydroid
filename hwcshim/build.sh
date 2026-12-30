@@ -9,4 +9,5 @@ cc -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-return-type-c
 	"$H/shim.cpp" -o "$O/libhwcshim.so" -llog -Wl,--exclude-libs,ALL
 "$B/llvm-strip" -s "$O/libhwcshim.so"
 for t in shimtest resizetest; do cc -std=c++17 -O1 -w "$H/test/$t.cpp" -o "$O/hwcshim-test/$t" -ldl; done
+cc -std=c++20 -O1 -w "$H/test/keytest.cpp" -o "$O/hwcshim-test/keytest" -llog
 cp "$O/libhwcshim.so" "$O/hwcshim-test/"

@@ -1,8 +1,9 @@
-// Preloaded into the image's hwcomposer (LD_PRELOAD in init.waydroid.rc). Two fixes, no Android sources needed:
+// Preloaded into the image's hwcomposer (LD_PRELOAD in init.waydroid.rc). Fixes, no Android sources needed:
 // 1. hwcomposer calls IWaydroidTask from Wayland callbacks while it holds its window mutex. system_server can be
 //    waiting for SurfaceFlinger, which waits for hwcomposer: deadlock. Here those calls run on their own thread.
 // 2. SurfaceView layers ("SurfaceView[pkg/activity]...") carry no task id, so video and games would be missing
-//    from per-app windows. They get the id of the window with the same package and activity.
+//    from per-app windows. They get the id of the window with the same package and activity. The keyboard ("InputMethod#...")
+//    has none either and would open as a window of its own over the app. It gets the id of the app right below it.
 // 3. Video frames come as YVU420_ANDROID ('9997') with only the first plane described. The compositor cannot import
 //    that and labwc 0.20 aborts (old texture, new source box). They are described as YV12 with all planes; NV12 gets
 //    its second plane. Any other format the compositor did not announce is shown as R8 (brightness in red) instead of killing it.
@@ -13,6 +14,15 @@
 // 5. After a size change hwcomposer drops its Wayland buffers and makes them again from the handles of the last frame, some of
 //    which Android has freed by then. Duplicating a closed descriptor fails, libwayland takes that for a dead connection and
 //    hwcomposer aborts; a null handle crashes it. Such a layer is left out of the frame, the next frame brings its new buffer.
+// 6. With one app shown at a time (persist.waydroid.multi_windows=false) hwcomposer keeps the windows of the other apps with a
+//    picture of their last frame, but drops them all as soon as Android's launcher shows, for example after closing one app.
+//    Here only the app that was shown until then loses its window. And while one app opens over another, frames go to the upper
+//    one; hwcomposer takes the lower one, whose last picture would show the other app. An app left with "Back" loses its window too when another app is below it,
+//    else that window would stay on the screen and pass touches to the other app. An app that Android brings to the front itself
+//    (its launcher entry was opened again) gets a new window, because Wayland clients cannot raise one. Same build check as 4.
+// 7. The navigation buttons of Android's launcher (framework/launcher.py) set waydroid.nav. Overview and Home are passed on to
+//    the compositor as key presses for its own window overview and home screen (installer/files/labwc-rule.py binds them). An app
+//    left with Home keeps its window, with a picture of its last frame.
 // It also logs why the Wayland connection died (hwcomposer aborts without saying). With the property
 // persist.waydroid.hwcshim_debug=1 the whole Wayland exchange goes to /data/misc/hwcshim.log.
 #include <android/log.h>
@@ -27,11 +37,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <semaphore.h>
 #include <time.h>
 #include <unistd.h>
 #include <deque>
+#include <functional>
+#include <list>
 #include <map>
 #include <set>
 #include <string>
@@ -110,8 +127,35 @@ static Ret post(int what, void *self, void *instr, uint32_t id) {
     return {};
 }
 
+// When a task's window got the focus. A switch of Android's that follows was asked for on the desktop.
+struct Asked { uint32_t task; int64_t ms; };
+static Asked asked_last[4];
+static uint32_t asked_newest = -1;
+static pthread_mutex_t asked_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static void ask(uint32_t task) {
+    static unsigned n;
+    pthread_mutex_lock(&asked_mu);
+    asked_last[n++ % 4] = {task, now_ms()};
+    asked_newest = task;
+    pthread_mutex_unlock(&asked_mu);
+}
+static int64_t home_ms = -100000;  // when Android's Home button was pressed
+static int64_t since_home() { return now_ms() - __atomic_load_n(&home_ms, __ATOMIC_RELAXED); }
+static bool asked(const std::string &task) {
+    pthread_mutex_lock(&asked_mu);
+    bool yes = std::to_string(asked_newest) == task;
+    for (auto &a : asked_last) yes |= a.ms && now_ms() - a.ms < 2000 && std::to_string(a.task) == task;
+    pthread_mutex_unlock(&asked_mu);
+    return yes;
+}
 EXPORT Ret focus(void *s, void *i, uint32_t id) asm(TASK "20_hidl_setFocusedTask" TAIL "j");
-Ret focus(void *s, void *i, uint32_t id) { return post(FOCUS, s, i, id); }
+Ret focus(void *s, void *i, uint32_t id) {
+    // On its way to the home screen the compositor gives the focus to one window after another.
+    if (since_home() < 800) return {};
+    ask(id);
+    return s ? post(FOCUS, s, i, id) : Ret{};
+}
 EXPORT Ret remove_(void *s, void *i, uint32_t id) asm(TASK "16_hidl_removeTask" TAIL "j");
 Ret remove_(void *s, void *i, uint32_t id) { return post(REMOVE, s, i, id); }
 EXPORT Ret remove_all(void *s, void *i) asm(TASK "33_hidl_removeAllVisibleRecentTasks" TAIL);
@@ -130,13 +174,22 @@ static const Str *rename_layer(const Str *in) {
     static auto *tids = new std::map<std::string, std::string>;  // "pkg/activity" and "pkg" to task id
     thread_local std::string out;
     thread_local Str ref;
+    thread_local std::string below;  // "TID:12#pkg/activity" of the last app layer in this frame; layers come bottom to top
+    auto renamed = [&](std::string name) {
+        out = std::move(name);
+        ref = {(uint64_t)(out.capacity() + 1) | 1, out.size(), out.c_str()};
+        return &ref;
+    };
     std::string s(d, n);
     size_t open, slash, end;
+    if (s.empty()) below.clear();  // the framebuffer target, always the last layer of a frame
+    if (s == "InputMethod" || s.compare(0, 12, "InputMethod#") == 0) return below.empty() ? in : renamed(below + s.substr(11));
     if (s.compare(0, 4, "TID:") == 0) {
         size_t hash = s.find('#');
         if (hash == s.npos || (slash = s.find('/', hash)) == s.npos) return in;
         end = s.find('#', slash);
         std::string tid = s.substr(4, hash - 4);
+        below = s.substr(0, end);
         pthread_mutex_lock(&m);
         if (tids->size() > 512) tids->clear();
         (*tids)[s.substr(hash + 1, end == s.npos ? end : end - hash - 1)] = tid;
@@ -153,9 +206,8 @@ static const Str *rename_layer(const Str *in) {
     std::string tid = it == tids->end() ? "" : it->second;
     pthread_mutex_unlock(&m);
     if (tid.empty()) return in;
-    out = "TID:" + tid + "#" + title + s.substr(end + 1);
-    ref = {(uint64_t)(out.capacity() + 1) | 1, out.size(), out.c_str()};
-    return &ref;
+    below = "TID:" + tid + "#" + title;
+    return renamed(below + s.substr(end + 1));
 }
 
 EXPORT Info split(const Str *name) asm(SPLIT);
@@ -445,6 +497,248 @@ static void toplevel_request(void *top, uint32_t opcode, const char *text) {
     pthread_mutex_unlock(&m);
 }
 }  // namespace resize
+
+namespace single {
+struct LayerInfo { int type; Str app, task, component; };  // type 0: named "TID:...", 1: other name, 2: no name
+struct Layers { LayerInfo *begin, *end; };
+static_assert(sizeof(LayerInfo) == 0x50);
+enum { DEVICE_DISPLAY = 0x108, D_WINDOWS = 0x178, D_EGL_WORK = 0x278, D_EGL_GO = 0x290, D_EGL_DONE = 0x2a0, L_FRAME = 0x30, L_SIZE = 0x78 };
+struct Rect { int left, top, right, bottom; };
+// The task of the current frame, and the one shown before the launcher. Only SurfaceFlinger's composer thread is here.
+static std::string current, shown;
+static bool launcher;
+static std::set<std::string> below;     // tasks seen under the current one in the last frame
+static std::string home_task;           // left with the Home button
+static thread_local std::string leave;  // its window is closed under hwcomposer's window lock, see erase_window
+
+static std::string text(const Str &t) {
+    return t.cap & 1 ? std::string(t.data, t.size) : std::string((const char *)&t + 1, *(const uint8_t *)&t >> 1);
+}
+
+static bool enabled() {
+    static bool on = [] {
+        char v[PROP_VALUE_MAX] = "";
+        __system_property_get("persist.waydroid.multi_windows", v);
+        return strcmp(v, "true") && strcmp(v, "1") && resize::enabled();
+    }();
+    return on;
+}
+
+static bool asked_after_home(const std::string &task) {
+    pthread_mutex_lock(&asked_mu);
+    bool yes = false;
+    for (auto &a : asked_last) yes |= a.ms > __atomic_load_n(&home_ms, __ATOMIC_RELAXED) && std::to_string(a.task) == task;
+    pthread_mutex_unlock(&asked_mu);
+    return yes;
+}
+
+// As hwcomposer does for inactive windows: copies the last frame on its EGL thread, before Android draws into that buffer again.
+static void keep_picture(char *display, const std::string &task) {
+    static auto snapshot = (void (*)(void *, void *))next_sym(resize::kHwc, "_Z28snapshot_inactive_app_windowP7displayP6window");
+    auto &windows = *(std::map<std::string, void *> *)(display + D_WINDOWS);
+    auto it = windows.find(task);
+    if (it == windows.end() || !it->second || !snapshot) return;
+    void *window = it->second;
+    ((std::list<std::function<void()>> *)(display + D_EGL_WORK))->push_back([=] { snapshot(display, window); });
+    sem_post((sem_t *)(display + D_EGL_GO));
+    while (sem_wait((sem_t *)(display + D_EGL_DONE)) && errno == EINTR) {}
+}
+
+static void frame(Layers *infos, char *layers, size_t count) {
+    if (!launcher && !current.empty()) shown = current;
+    launcher = false;
+    std::string last = std::move(current);
+    std::set<std::string> last_below = std::move(below);
+    current.clear(); below.clear(); leave.clear();
+    if (!count || size_t(infos->end - infos->begin) != count) return;
+    auto height = [&](size_t i) { auto &f = resize::at<Rect>(layers, i * L_SIZE + L_FRAME); return f.bottom - f.top; };
+    // Bottom to top, the framebuffer target last. Small windows (picture in picture) do not count.
+    int screen = height(count - 1);
+    for (size_t i = count; i-- > 0 && current.empty();)
+        if (infos->begin[i].type == 0 && height(i) >= screen * 3 / 4) current = text(infos->begin[i].task);
+    // Home was pressed: from the first frame with the launcher under the app, the app's window keeps what it shows.
+    static int64_t home_seen;
+    if (int64_t ms = __atomic_load_n(&home_ms, __ATOMIC_RELAXED); ms != home_seen) { home_seen = ms; home_task.clear(); }
+    if (since_home() < 3000) {
+        if (home_task.empty() && !last.empty()) home_task = last;
+        for (auto *l = infos->begin; l != infos->end && current == home_task && !home_task.empty() && !asked_after_home(current); l++)
+            if (l->type == 0 && text(l->app) == "com.android.launcher3") current = text(l->task);
+    } else home_task.clear();
+    for (auto *l = infos->begin; l != infos->end; l++) {
+        if (l->type != 0) continue;
+        if (current.empty()) current = text(l->task);  // hwcomposer's choice
+        if (text(l->task) != current) { below.insert(text(l->task)); l->type = 1; }
+    }
+    // Android switched on its own. If the last app was above this one and is gone, it was left with "Back" and its window goes.
+    // Else this one was opened again: hwcomposer makes it a new window, which the compositor shows on top.
+    if (!last.empty() && !current.empty() && last != current && !asked(current))
+        leave = last_below.count(current) && !below.count(last) ? last : current;
+}
+}  // namespace single
+
+// Presses one key on a virtual keyboard, over a connection of its own.
+namespace keys {
+enum { OVERVIEW = 92, HOME = 93 };  // evdev codes, 8 less than in the keymap
+constexpr char kMap[] = R"(xkb_keymap {
+xkb_keycodes { minimum = 8; maximum = 255; <OVER> = 100; <HOME> = 101; };
+xkb_types { type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; }; };
+xkb_compatibility { interpret Any + AnyOf(all) { action = NoAction(); }; };
+xkb_symbols { key <OVER> { [ XF86TaskPane ] }; key <HOME> { [ XF86LaunchF ] }; };
+};)";
+
+struct Wire {
+    int fd = -1;
+    std::string in;
+    uint32_t seat = 0, manager = 0;
+
+    bool send(uint32_t object, uint32_t opcode, const std::string &body = "", int pass = -1) {
+        uint32_t head[2] = {object, uint32_t(8 + body.size()) << 16 | opcode};
+        std::string out((char *)head, 8);
+        out += body;
+        iovec v = {out.data(), out.size()};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+        msghdr m = {};
+        m.msg_iov = &v; m.msg_iovlen = 1;
+        if (pass >= 0) {
+            m.msg_control = control; m.msg_controllen = sizeof control;
+            cmsghdr *c = CMSG_FIRSTHDR(&m);
+            c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(c), &pass, sizeof(int));
+        }
+        return sendmsg(fd, &m, MSG_NOSIGNAL) == (ssize_t)out.size();
+    }
+    // Reads until the compositor has handled everything sent so far.
+    bool sync(uint32_t callback) {
+        if (!send(1, 0, u32(callback))) return false;
+        for (;;) {
+            while (in.size() >= 8) {
+                uint32_t object, word;
+                memcpy(&object, in.data(), 4); memcpy(&word, in.data() + 4, 4);
+                size_t size = word >> 16;
+                if (size < 8) return false;
+                if (in.size() < size) break;
+                std::string body = in.substr(8, size - 8);
+                in.erase(0, size);
+                if (object == 1 && (word & 0xffff) == 0) { LOG("key: the compositor refused"); return false; }
+                if (object == 2 && (word & 0xffff) == 0 && body.size() > 12) {
+                    uint32_t name;
+                    memcpy(&name, body.data(), 4);
+                    std::string interface = body.c_str() + 8;
+                    if (interface == "wl_seat" && !seat) seat = name;
+                    if (interface == "zwp_virtual_keyboard_manager_v1") manager = name;
+                }
+                if (object == callback) return true;
+            }
+            char buf[4096];
+            ssize_t n = recv(fd, buf, sizeof buf, 0);
+            if (n <= 0) return false;
+            in.append(buf, n);
+        }
+    }
+    static std::string u32(uint32_t v) { return std::string((char *)&v, 4); }
+    bool bind(uint32_t name, const char *interface, uint32_t id) {
+        std::string s(interface);
+        s.push_back(0);
+        uint32_t length = s.size();
+        s.resize((s.size() + 3) & ~size_t(3));
+        return send(2, 0, u32(name) + u32(length) + s + u32(1) + u32(id));
+    }
+    ~Wire() { if (fd >= 0) close(fd); }
+};
+
+static bool press(uint32_t code) {
+    const char *dir = getenv("XDG_RUNTIME_DIR"), *name = getenv("WAYLAND_DISPLAY");
+    sockaddr_un a = {};
+    a.sun_family = AF_UNIX;
+    if (!name || !*name || (*name != '/' && !dir)) return false;
+    size_t n = *name == '/' ? snprintf(a.sun_path, sizeof a.sun_path, "%s", name) : snprintf(a.sun_path, sizeof a.sun_path, "%s/%s", dir, name);
+    if (n >= sizeof a.sun_path) return false;
+    Wire w;
+    w.fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    timeval limit = {2, 0};
+    setsockopt(w.fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    auto u = Wire::u32;
+    if (w.fd < 0 || connect(w.fd, (sockaddr *)&a, sizeof a) || !w.send(1, 1, u(2)) || !w.sync(3)) return false;
+    if (!w.seat || !w.manager) { LOG("key: the compositor has no virtual keyboards"); return false; }
+    int map = memfd_create("keymap", MFD_CLOEXEC);
+    bool ok = map >= 0 && write(map, kMap, sizeof kMap) == (ssize_t)sizeof kMap && w.bind(w.seat, "wl_seat", 4) &&
+              w.bind(w.manager, "zwp_virtual_keyboard_manager_v1", 5) && w.send(5, 0, u(4) + u(6)) && w.send(6, 0, u(1) + u(sizeof kMap), map) &&
+              w.send(6, 1, u(1) + u(code) + u(1)) && w.send(6, 1, u(20) + u(code) + u(0)) && w.sync(7) && w.send(6, 3) && w.sync(8);
+    if (map >= 0) close(map);
+    return ok;
+}
+
+static void *watch(void *) {
+    constexpr char kNav[] = "waydroid.nav";
+    pthread_setname_np(pthread_self(), "hwcshim-nav");
+    __system_property_set(kNav, "-");
+    const prop_info *info = __system_property_find(kNav);
+    if (!info) { LOG("no %s", kNav); return nullptr; }
+    uint32_t serial = __system_property_serial(info);
+    for (;;) {
+        if (!__system_property_wait(info, serial, &serial, nullptr)) continue;
+        char v[PROP_VALUE_MAX] = "";
+        __system_property_get(kNav, v);
+        bool home = !strncmp(v, "home", 4);
+        if (!home && strncmp(v, "overview", 8)) continue;
+        if (home) __atomic_store_n(&home_ms, now_ms(), __ATOMIC_RELAXED);
+        if (!press(home ? HOME : OVERVIEW)) LOG("the %s button did not reach the compositor", home ? "Home" : "Overview");
+    }
+}
+
+static void start() {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { pthread_t t; pthread_create(&t, nullptr, watch, nullptr); });
+}
+}  // namespace keys
+
+#define SETUP "_ZN24split_layer_names_helper5setupEP30waydroid_hwc_composer_device_1PK11hwc_layer_1m"
+EXPORT void setup_layers(void *self, void *device, char *layers, size_t count) asm(SETUP);
+void setup_layers(void *self, void *device, char *layers, size_t count) {
+    static auto real = (void (*)(void *, void *, char *, size_t))next_sym(resize::kHwc, SETUP);
+    real(self, device, layers, count);
+    if (!single::enabled()) return;
+    keys::start();
+    single::frame((single::Layers *)self, layers, count);
+}
+
+#define ERASE "_ZN12open_windows5eraseERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE"
+#define CLEAR "_Z18clear_open_windowsP30waydroid_hwc_composer_device_1"
+// In every frame of an app hwcomposer closes the "Waydroid" window, if any, with its window lock held.
+EXPORT void erase_window(void *windows, const Str *key) asm(ERASE);
+void erase_window(void *windows, const Str *key) {
+    static auto real = (void (*)(void *, const Str *))next_sym(resize::kHwc, ERASE);
+    real(windows, key);
+    if (single::leave.empty() || single::text(*key) != "Waydroid") return;
+    std::string task = std::move(single::leave);
+    single::leave.clear();
+    Str k = {(uint64_t)(task.capacity() + 1) | 1, task.size(), task.c_str()};
+    real(windows, &k);
+}
+
+EXPORT void clear_windows(void *device) asm(CLEAR);
+void clear_windows(void *device) {
+    using namespace single;
+    static auto real = (void (*)(void *))next_sym(resize::kHwc, CLEAR);
+    static auto erase = (void (*)(void *, const Str *))next_sym(resize::kHwc, ERASE);
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("waydroid.active_apps", v);
+    // "none": Android's screen was closed, everything goes. Without a task it was not called for the launcher.
+    if (!strcmp(v, "none") || current.empty() || !erase || !enabled()) return real(device);
+    launcher = true;
+    char *display = resize::at<char *>(device, DEVICE_DISPLAY);
+    void *windows = display + D_WINDOWS;
+    if (!shown.empty() && shown == home_task) {
+        keep_picture(display, shown);
+        shown.clear();
+    }
+    for (const std::string &key : {std::string("Waydroid"), shown}) {
+        Str k = {(uint64_t)(key.capacity() + 1) | 1, key.size(), key.c_str()};
+        if (!key.empty()) erase(windows, &k);
+    }
+    leave.clear();
+    shown.clear();
+}
 
 EXPORT int wl_proxy_add_listener(void *proxy, void (*const *listener)(), void *data) {
     static auto real = (int (*)(void *, void (*const *)(), void *))next_sym(resize::kHwc, "wl_proxy_add_listener");

@@ -4,7 +4,7 @@ set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd) V=${1:?version, for example 0.1.0-alpha} N=orchard-waydroid-$1
 cd "$R"
 D=dist/$N; rm -rf "$D"; mkdir -p "$D"
-for f in binder_linux.ko mesa-overlay.tar.zst libhwcshim.so services.jar.patch services.jar.prof.patch; do
+for f in binder_linux.ko mesa-overlay.tar.zst libhwcshim.so services.jar.patch services.jar.prof.patch Launcher3QuickStep.apk.patch; do
 	[ -s "build/$f" ] || { echo "build/$f is missing: see docs/building.md"; exit 1; }
 	install -m644 "build/$f" "$D/$f"
 done

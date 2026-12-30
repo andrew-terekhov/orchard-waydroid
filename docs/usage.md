@@ -11,8 +11,20 @@
 Android windows open in full screen. Without a keyboard: swipe up to the home screen, then "Android Fullscreen".
 Android follows the window's size, so it turns with the phone and fills the screen.
 
-One app is visible at a time: opening another one closes the first window, the app stays in memory. Without a window
-Android freezes after a few minutes and uses no CPU; opening an app wakes it. Commands to a frozen Android hang.
+Every app has its own window and closing the window closes the app. One app runs in front at a time: the windows of the
+others show their last picture until you switch to them. Without a window Android freezes after a few minutes and uses no
+CPU; opening an app wakes it. Commands to a frozen Android hang.
+
+## Android's navigation buttons
+
+| Button | In an app window | With the whole Android screen |
+|---|---|---|
+| Back (triangle) | back inside the app | the same |
+| Home (circle) | the desktop's home screen; all windows are minimized, the app keeps running | Android's launcher |
+| Overview (square) | the desktop's window overview | Android's list of apps |
+
+Home and Overview reach the desktop as the keys `XF86LaunchF` and `XF86TaskPane`, which the installer binds in labwc's
+`rc.xml`. You can bind them to something else there. In landscape the buttons are not drawn.
 
 ## An app stays narrow when the phone is turned
 

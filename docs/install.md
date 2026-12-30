@@ -22,7 +22,7 @@ sudo ./androidctl install
 
 It installs `waydroid`, `android-tools` and small helpers with pacman, loads Binder, downloads the Android image and
 checks its SHA-256, adds the files listed in [architecture](architecture.md), and boots Android twice. In labwc's
-`rc.xml` it adds one rule (copy: `rc.xml.bak-android`). Running it again repairs or updates an installation; apps and
+`rc.xml` it adds a window rule and two key bindings (copy: `rc.xml.bak-android`). Running it again repairs or updates an installation; apps and
 data stay.
 
 To use image archives you already have: `sudo ANDROID_IMAGES=/path ./androidctl install`, with `system.img.tar.zst`

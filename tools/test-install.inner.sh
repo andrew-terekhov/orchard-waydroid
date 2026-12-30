@@ -44,17 +44,23 @@ sum() { sha256sum "$1" | cut -d' ' -f1; }
 check "services.jar as built" test "$(sum $O/system/framework/services.jar)" = 2fbba578c26828ca77aa5afef0275f0140c38d606e8ccfeb6ed7d54662447e8e
 check "profile as built" test "$(sum $O/system/framework/services.jar.prof)" = e0aa600065aed9667997ea8b5e3e15ab90a33dd1b29af51f9b3bdd10a237491a
 check "waydroid-init as tested on the phone" test "$(sum $O/vendor/bin/waydroid-init)" = 081a001ab7acf89665f50c3165df19a0abab56fb905fc96c04a9221331413963
+check "task service calls removeTask" test "$(sum $O/system/bin/hw/vendor.waydroid.task@1.0-service)" = a3a5a30746f1bd84f5188b8189169bc0152e4559c7ec59f12b36c591e866453f
+check "launcher as built" test "$(sum $O/system/system_ext/priv-app/Launcher3QuickStep/Launcher3QuickStep.apk)" = 2ea3c8e47799f1ffb4497e95875be3612e5f3f44f3b55f946013d8ac6361587a
 check "init.waydroid.rc as tested on the phone" test "$(sum $O/system/etc/init/init.waydroid.rc)" = 54c965dadfb96271157a96b6b27482cf4001dfd0f62f97eff1b6a273d9098334
 check "Mesa and shim in place" test -s $O/vendor/lib64/hw/vulkan.asahi.so -a -s $O/vendor/lib64/libhwcshim.so -a -s $O/vendor/lib64/libgbm_mesa_wrapper.so
 check "Google hidden" test -c $O/system/product/priv-app/GmsCore
 check "properties written" grep -q '^debug.hwui.renderer = skiagl' /var/lib/waydroid/waydroid.cfg
 check "GPU choice written" grep -q vulkan=asahi /home/phone/.local/share/waydroid/data/misc/waydroid_settings
 check "labwc rule added, still XML" sh -c "grep -q 'identifier=\"waydroid' $rc && python3 -c 'import xml.dom.minidom,sys; xml.dom.minidom.parse(\"$rc\")'"
+check "labwc keys added" test "$(grep -c 'XF86TaskPane\|XF86LaunchF' $rc)" = 2
 check "user keeps the labwc file" test "$(stat -c %U $rc)" = phone
 cp $rc /tmp/rc.1
 androidctl install > /tmp/out 2>&1 && ok "install again" || { no "install again"; tail -20 /tmp/out; }
 check "labwc rule only once" cmp -s $rc /tmp/rc.1
 check "images not unpacked again" grep -q "system image: present" /tmp/out
+L1=/tmp/rc.old; sed '/orchard-waydroid: Android.s Overview/,/<\/keyboard>/d' $rc > $L1
+check "test file is without the keys" sh -c "! grep -q XF86TaskPane $L1 && grep -q waydroid $L1"
+python3 -I $L/labwc-rule.py add $L1; check "an earlier release's labwc file gets the keys" cmp -s $L1 $rc
 androidctl status > /tmp/out 2>&1; check "status: kernel supported" grep -q "supported$" /tmp/out
 androidctl autostart on; check "autostart unit" grep -q "androidctl start" /etc/systemd/system/orchard-waydroid.service
 echo y | androidctl uninstall > /tmp/out 2>&1 || { no uninstall; tail /tmp/out; }

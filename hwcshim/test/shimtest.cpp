@@ -51,6 +51,15 @@ int main() {
     Out x = run("SurfaceView[com.zzz/com.zzz.Main](BLAST)#9"), b = run("StatusBar#4");
     ok("unknown SurfaceView and other layers stay raw", x.type == b.type && b.type != w.type);
 
+    run(""); Out k0 = run("InputMethod#87");
+    ok("keyboard without an app stays raw", k0.type == b.type && !strcmp(s(k0.f[0]), "InputMethod"));
+    run("TID:12#com.a.b/com.a.b.Main#33"); run("TID:14#com.c.d/com.c.d.Main#35"); run("StatusBar#4");
+    Out k1 = run("InputMethod#87");
+    ok("keyboard goes into the app below it", k1.type == w.type && !strcmp(s(k1.f[0]), "com.c.d") && !strcmp(s(k1.f[1]), "14") && !strcmp(s(k1.f[2]), "com.c.d.Main"));
+    run("SurfaceView[com.a.b/com.a.b.Main](BLAST)#7"); Out k2 = run("InputMethod#87");
+    ok("keyboard over a SurfaceView", k2.type == w.type && !strcmp(s(k2.f[1]), "12"));
+    run(""); Out k3 = run("InputMethod#87"); ok("the next frame starts anew", k3.type == b.type);
+
     // A real proxy over a local binder that knows no transaction: every call runs to its end and fails politely.
     void *binder = calloc(1, 512); ((void (*)(void *))sym(hidl, "_ZN7android8hardware9BHwBinderC1Ev"))(binder);
     auto vbase = [](void *p) { return (char *)p + (*(ptrdiff_t **)p)[-3]; };

@@ -32,6 +32,19 @@ The part that does this checks the exact builds of two libraries and stays off f
 `sudo waydroid logcat | grep hwcshim`. Switch it off with
 `waydroid prop set persist.waydroid.hwcshim_resize 0` and a new session.
 
+## Going back to 0.1.0-alpha
+
+Its installer does not know three changes of 0.1.1-alpha. Undo them, then run `sudo ./androidctl install` from the old
+release:
+
+```sh
+sudo androidctl stop
+sudo rm /var/lib/waydroid/overlay/system/system_ext/priv-app/Launcher3QuickStep/Launcher3QuickStep.apk
+sudo rm "/var/lib/waydroid/overlay/system/bin/hw/vendor.waydroid.task@1.0-service"
+```
+
+After the installation: `waydroid prop set persist.waydroid.multi_windows true` and a new session.
+
 ## AirPlay picture is black
 
 See [network](network.md#airplay-from-an-iphone-or-mac). Protected video (Netflix and similar) is always black.

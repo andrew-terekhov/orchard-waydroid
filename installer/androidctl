@@ -25,6 +25,8 @@ VENDOR_SHA=f828df7dd4d86ec1687725a9d830095e9f4675b72d34ef95f8c079b79ee82fae
 STOCK_SERVICES=c7bba154c73b006cc68cd82be8106e8a95bcf37cfc3ca14def119ad690eccd50
 STOCK_INIT=30e514205679e98c9ea4de92c3b7726d331bc7d342d5d9569b9e26d6453409b3
 STOCK_RC=f0ccfee6f821af70314f1a6005a5151d17ef1005425f158e31df023e108874d2
+STOCK_LAUNCHER=fc62d762bf7242d8083f80f4ce2f3852c794093ff7cb7fa550c9fa5022403e1d
+STOCK_TASK=01091f1c3ecaff69816af22d357b0cf7f67a1f382b29eca7cd1584cb321bee6b
 
 die() { echo "androidctl: $*" >&2; exit 1; }
 say() { echo "== $*"; }
@@ -152,6 +154,13 @@ install_overlay() {
 		rm -f "$t/new"
 	done
 
+	# The launcher draws the navigation buttons: Home and Overview tell the desktop (framework/launcher.py).
+	local l=system_ext/priv-app/Launcher3QuickStep/Launcher3QuickStep.apk
+	stock system /system/$l $STOCK_LAUNCHER "$t/launcher"
+	zstd -dqf --long=27 --patch-from="$t/launcher" "$LIB/Launcher3QuickStep.apk.patch" -o "$t/new"
+	install -Dm644 "$t/new" "$o/system/$l"
+	rm -f "$t/new"
+
 	# waydroid-init forces ro.config.low_ram below 3 GB, and SystemUI of this image crashes with it:
 	# one letter changed, so that it sets a property nobody reads.
 	stock vendor /bin/waydroid-init $STOCK_INIT "$t/waydroid-init"
@@ -164,6 +173,19 @@ b[i + 14] = ord("x")
 open(sys.argv[1], "wb").write(b)
 PY
 	install -Dm755 "$t/waydroid-init" "$o/vendor/bin/waydroid-init"
+
+	# Closing a window must close the app. Android 16 has one more call before removeTask in IActivityTaskManager,
+	# this service still uses the old numbers: 22 and 23 instead of 23 and 24.
+	stock system "/system/bin/hw/vendor.waydroid.task@1.0-service" $STOCK_TASK "$t/task"
+	python3 -I - "$t/task" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+for at, old in (0x51cc, 0x16), (0x52f8, 0x17):  # mov w1, #old
+    assert b[at:at + 4] == (0x52800001 | old << 5).to_bytes(4, "little")
+    b[at:at + 4] = (0x52800001 | old + 1 << 5).to_bytes(4, "little")
+open(sys.argv[1], "wb").write(b)
+PY
+	install -Dm755 "$t/task" "$o/system/bin/hw/vendor.waydroid.task@1.0-service"
 
 	# hwcomposer starts with the shim.
 	stock system /system/etc/init/init.waydroid.rc $STOCK_RC "$t/rc"
@@ -223,7 +245,11 @@ android_settings() {
 	android settings put global device_provisioned 1
 	android locksettings set-disabled true >/dev/null || true
 	android settings put global force_resizable_activities 0
+	# Its precompiled code belongs to the unchanged file.
+	android cmd package compile -m speed-profile -f com.android.launcher3 >/dev/null || true
+	# Android keeps persist.* in its data, and that wins over waydroid.cfg: a value from an earlier release would stay.
 	local s
+	for s in $(grep '^persist\.' "$LIB/properties.txt"); do android setprop "${s%%=*}" "${s#*=}"; done
 	for s in window_animation_scale transition_animation_scale animator_duration_scale; do
 		android settings put global $s 0.5
 	done

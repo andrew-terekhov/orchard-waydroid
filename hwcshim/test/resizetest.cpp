@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <map>
+#include <string>
 #include <vector>
 struct Iface; struct Msg { const char *name, *sig; const Iface **types; };
 struct Iface { const char *name; int version, nreq; const Msg *req; int nev; const Msg *ev; };
@@ -126,5 +127,60 @@ int main() {
     ok("layer with a closed descriptor is left out, fence closed", apply(nullptr, layer, 0, nullptr) == -1 && fcntl(fence, F_GETFD) == -1);
     h[3] = 0; at<int>(layer, 0x50) = -1; handle_free(h);
     ok("layer with a freed buffer is left out", apply(nullptr, layer, 0, nullptr) == -1);
+    // The launcher shows: only the app that was visible loses its window. Null windows in the real container.
+    struct Str { uint64_t cap, size; const char *data; };
+    auto str = [](const char *t) { return Str{(strlen(t) + 1) | 1, strlen(t), strdup(t)}; };
+    // Runs hwcomposer's own layer_names -> layer_infos code on {name, top, bottom} and returns the tasks left.
+    auto setup = (void (*)(void *, void *, void *, size_t))sym(RTLD_DEFAULT, "_ZN24split_layer_names_helper5setupEP30waydroid_hwc_composer_device_1PK11hwc_layer_1m");
+    static char pdev[0x200]; at<void *>(pdev, 0x108) = disp; at<void *>(disp, 0x310) = disp + 0x318;
+    struct Lay { const char *name; int top, bottom; };
+    auto frame = [&](std::vector<Lay> v) { v.push_back({"", 0, 1792});
+        static char layers[8 * 0x78]; memset(layers, 0, sizeof layers);  // no more than 8
+        for (size_t k = 0; k < v.size(); k++) { char *l = layers + k * 0x78; at<int>(l, 0) = k + 1 == v.size() ? 3 : 1; at<int>(l, 0x34) = v[k].top; at<int>(l, 0x3c) = v[k].bottom; }
+        static bool nodes; if (!nodes) { void *infos[3] = {}; setup(infos, pdev, layers, 8); nodes = true; }  // fills the map
+        struct Walk { static void go(char *n, std::vector<Lay> &v) { if (!n) return; go(at<char *>(n, 0), v); go(at<char *>(n, 8), v);
+            unsigned k = at<uint32_t>(n, 0x20); const char *t = k < v.size() ? v[k].name : ""; at<Str>(n, 0x28) = Str{(strlen(t) + 1) | 1, strlen(t), strdup(t)}; } };
+        Walk::go(at<char *>(disp, 0x318), v);
+        void *real[3] = {}; setup(real, pdev, layers, v.size());
+        std::string out; for (char *l = (char *)real[0]; l < real[1]; l += 0x50) if (at<int>(l, 0) == 0) { auto &t = at<Str>(l, 0x20);
+            out += (out.empty() ? "" : " ") + (t.cap & 1 ? std::string(t.data, t.size) : std::string((char *)&t + 1, *(uint8_t *)&t >> 1)); }
+        return out; };
+    auto add = (void (*)(void *, const Str *, void **))sym(hwc, "_ZN12open_windows3addERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEENS0_10unique_ptrI6windowNS0_14default_deleteISA_EEEE");
+    auto clear = (void (*)(void *))sym(RTLD_DEFAULT, "_Z18clear_open_windowsP30waydroid_hwc_composer_device_1");
+    dladdr((void *)clear, &i); ok("hwcomposer calls the shim's clear_open_windows", strstr(i.dli_fname, "hwcshim") && *(void **)(base + 0x71950) == (void *)clear);
+    char *map = disp + 0x178; at<void *>(map, 0) = map + 8; at<void *>(disp, 0x190) = disp + 0x198;
+    auto count = [&] { return at<size_t>(map, 0x10); };
+    auto open_ = [&](const char *key) { void *none = nullptr; Str k = str(key); add(map, &k, &none); };
+    Lay L{"TID:1#com.android.launcher3/com.android.launcher3.L#2", 0, 1792}, A{"TID:12#com.a/com.a.M#3", 0, 1792}, B{"TID:14#com.b/com.b.M#5", 0, 1792},
+        bar{"StatusBar#4", 0, 63}, pip{"TID:15#com.p/com.p.M#6", 1200, 1500}, dialog{"TID:12#com.a/com.a.D#7", 700, 1000};
+    ok("one app", frame({A, bar}) == "12"); ok("opening over another app: the upper one", frame({A, B, bar}) == "14");
+    ok("app with a dialog", frame({A, dialog, bar}) == "12 12"); ok("picture in picture does not take over", frame({A, pip, bar}) == "12");
+    ok("no app", frame({bar}) == ""); ok("a small app window alone", frame({dialog}) == "12");
+    auto launcher = [&] { frame({L}); clear(pdev); };
+    open_("12"); open_("14"); open_("Waydroid"); frame({bar}); clear(pdev);
+    ok("without an app or launcher everything is closed", count() == 0);
+    open_("12"); open_("14"); open_("15"); open_("Waydroid");
+    frame({B}); frame({A}); frame({L, A});
+    launcher(); ok("only the visible app's window and the full screen are closed", count() == 2);
+    launcher(); launcher(); ok("others stay while the launcher shows", count() == 2);
+    frame({B}); launcher(); ok("the next visible app closes too", count() == 1);
+    auto erase = (void (*)(void *, const Str *))sym(RTLD_DEFAULT, "_ZN12open_windows5eraseERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE");
+    ok("hwcomposer calls the shim's erase", *(void **)(base + 0x71700) == (void *)erase);
+    auto cleanup = [&] { Str k = str("Waydroid"); erase(map, &k); };  // as hwcomposer does in every frame of an app
+    std::string made;  // windows hwcomposer had to make
+    auto show = [&](std::vector<Lay> v) { std::string t = frame(v); cleanup(); size_t n = count(); Str k = str(t.c_str()); void *none = nullptr;
+        add(map, &k, &none); if (count() > n) made += t + " "; };
+    struct Ret { char c[40]; }; auto focus = (Ret (*)(void *, void *, uint32_t))sym(RTLD_DEFAULT, "_ZN6vendor8waydroid4task4V1_016BpHwWaydroidTask20_hidl_setFocusedTaskEPN7android8hardware10IInterfaceEPNS5_7details16HidlInstrumentorEj");
+    Lay C{"TID:15#com.c/com.c.M#9", 0, 1792};
+    clear(pdev); at<void *>(map, 0) = map + 8; while (count()) { for (const char *t : {"12", "14", "15"}) { Str k = str(t); erase(map, &k); } }
+    focus(nullptr, nullptr, 12); show({A}); focus(nullptr, nullptr, 14); show({A, B}); show({B}); focus(nullptr, nullptr, 15); show({C});
+    ok("three apps opened, three windows", count() == 3 && made == "12 14 15 "); made = "";
+    focus(nullptr, nullptr, 14); show({C, B}); focus(nullptr, nullptr, 15); show({B}); show({C}); show({B});
+    ok("quick switching on the desktop keeps the windows", count() == 3 && made.empty());
+    usleep(2100000); show({B, A}); show({A}); ok("opened again from its launcher entry: a new window, others stay", count() == 3 && made == "12 "); made = "";
+    show({A}); show({A}); ok("only once", made.empty()); focus(nullptr, nullptr, 12);
+    show({A, B}); ok("so does the next one", count() == 3 && made == "14 "); focus(nullptr, nullptr, 14); made = ""; usleep(2100000);
+    show({A, B}); show({A}); ok("left with Back: its window closes, the lower one stays", count() == 2 && made.empty());
+    { Str k = str("14"); size_t n = count(); erase(map, &k); ok("it was the right one", count() == n); }
     puts(bad ? "FAILED" : "ALL PASS"); _exit(bad);
 }
