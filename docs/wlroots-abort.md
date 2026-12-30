@@ -80,8 +80,8 @@ labwc with the small client described above.
 
 ## Root cause
 
-From reading unmodified wlroots 0.20.2 (`d783533489e1f75d6886c2ab5c5960090ef268f8`). Orchard's own patches were not
-reviewed; the log above has the same file and line numbers for the first and last steps.
+From reading unmodified wlroots 0.20.2 (`d783533489e1f75d6886c2ab5c5960090ef268f8`). None of
+Orchard's 10 patches in `packages/wlroots0.20/patches` (at `9b3d33f`) changes `types/wlr_compositor.c`, where the bug is.
 
 1. `types/wlr_linux_dmabuf_v1.c:208`, `check_import_dmabuf()`: only checks that the kernel accepts each file descriptor.
    The format and the number of planes are not checked (`TODO: check number of planes`, line 215), so the buffer is
@@ -116,8 +116,11 @@ Preferred: update to wlroots 0.20.3, or backport the upstream commit. Its whole 
 ```
 
 With it, `surface->buffer` becomes NULL and `surface_reconfigure()` clears the scene buffer, so the surface should simply
-not be drawn. We have not built it, checked it against Orchard's patches for wlroots and labwc, or rerun the reproducer
-on it.
+not be drawn. Orchard's 10 wlroots patches apply
+cleanly to 0.20.3, and the fix applies cleanly on top of 0.20.2 with those patches. We have not built either, checked
+Orchard's labwc patches, or rerun the reproducer.
+
+Reported to Orchard as [packages #158](https://github.com/OrchardLinux/packages/issues/158).
 
 ## Workaround used here
 

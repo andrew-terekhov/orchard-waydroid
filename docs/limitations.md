@@ -9,7 +9,6 @@
 - **Vulkan** works in apps, not for Android's own interface.
 - **No Google services**, no 32-bit apps, no Bluetooth, no phone functions.
 - **No camera.** Orchard has a driver for the rear camera, but Android lists no camera. Not investigated yet.
-- **Sound plays.** The microphone was not tested.
 - **AirPlay** only with an older receiver, see [network](network.md).
 - The first boot takes longer: the kernel has no userfaultfd, so Android recompiles its system code.
 
