@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+"""Full screen for the Android windows: android-fullscreen [toggle|on|off|list] [app_id pattern]
+
+Asks the compositor over wlr-foreign-toplevel-management, without other packages.
+All Android windows change together, because Waydroid has one size for all of them.
+"""
+import fnmatch, os, socket, struct, sys
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+if cmd not in ("toggle", "on", "off", "list"):
+    sys.exit(__doc__)
+patterns = [sys.argv[2]] if len(sys.argv) > 2 else ["Waydroid", "waydroid.*"]
+runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+sock = socket.socket(socket.AF_UNIX)
+sock.settimeout(5)
+sock.connect(os.path.join(runtime, os.environ.get("WAYLAND_DISPLAY", "wayland-0")))
+
+
+def send(obj, op, *args):
+    body = b""
+    for a in args:
+        if isinstance(a, str):
+            s = a.encode() + b"\0"
+            body += struct.pack("=I", len(s)) + s + b"\0" * (-len(s) % 4)
+        else:
+            body += struct.pack("=I", a)
+    sock.sendall(struct.pack("=II", obj, (8 + len(body)) << 16 | op) + body)
+
+
+def string(b):
+    n = struct.unpack_from("=I", b)[0]
+    return b[4:3 + n].decode(errors="replace")
+
+
+# New object ids must follow each other: the first roundtrip takes 3.
+REGISTRY, MANAGER, SEAT = 2, 4, 5
+next_id, buf, windows, found = 3, b"", {}, {}
+
+
+def roundtrip():
+    """Handles events until everything sent so far has been answered."""
+    global next_id, buf
+    done, next_id = next_id, next_id + 1
+    send(1, 0, done)
+    while True:
+        while len(buf) < 8 or len(buf) < struct.unpack_from("=I", buf, 4)[0] >> 16:
+            data = sock.recv(65536)
+            if not data:
+                sys.exit("compositor closed the connection")
+            buf += data
+        obj, w = struct.unpack_from("=II", buf)
+        b, buf, op = buf[8:w >> 16], buf[w >> 16:], w & 0xFFFF
+        if obj == done:
+            return
+        if obj == 1 and op == 0:
+            sys.exit("Wayland error: " + string(b[8:]))
+        if obj == REGISTRY and op == 0:
+            found[string(b[4:])] = (struct.unpack_from("=I", b)[0], struct.unpack_from("=I", b, len(b) - 4)[0])
+        elif obj == MANAGER and op == 0:
+            windows[struct.unpack("=I", b)[0]] = {"title": "", "app_id": "", "state": ()}
+        elif obj in windows:
+            if op == 0:
+                windows[obj]["title"] = string(b)
+            elif op == 1:
+                windows[obj]["app_id"] = string(b)
+            elif op == 4:
+                windows[obj]["state"] = struct.unpack_from(f"={(len(b) - 4) // 4}I", b, 4)
+            elif op == 6:
+                del windows[obj]
+
+
+send(1, 1, REGISTRY)
+roundtrip()
+for name, obj, version in (("zwlr_foreign_toplevel_manager_v1", MANAGER, 3), ("wl_seat", SEAT, 1)):
+    if name not in found:
+        sys.exit(f"compositor has no {name}")
+    send(REGISTRY, 0, found[name][0], name, min(version, found[name][1]), obj)
+next_id = 6
+roundtrip()
+roundtrip()
+
+MINIMIZED, ACTIVATED, FULLSCREEN = 1, 2, 3
+mine = {k: w for k, w in windows.items() if any(fnmatch.fnmatchcase(w["app_id"], p) for p in patterns)}
+if cmd == "list":
+    names = ("maximized", "minimized", "activated", "fullscreen")
+    for w in windows.values():
+        print(w["app_id"], "|", w["title"], "|", " ".join(names[s] for s in w["state"] if s < 4))
+    sys.exit()
+if not mine:
+    sys.exit("no Android window")
+on = cmd == "on" or cmd == "toggle" and not any(FULLSCREEN in w["state"] for w in mine.values())
+for k in mine:
+    if on:
+        send(k, 8, 0)
+    else:
+        send(k, 9)
+# Coming from the launcher, go back to the app if there is no doubt which one.
+if len(mine) == 1:
+    send(next(iter(mine)), 4, SEAT)
+roundtrip()
+print("fullscreen", "on" if on else "off", "for", len(mine))

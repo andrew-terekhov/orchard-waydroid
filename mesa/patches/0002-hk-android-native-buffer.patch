@@ -1,0 +1,185 @@
+hk: support VK_ANDROID_native_buffer
+
+Built on the shared vk_android helpers. A gralloc buffer is treated as an image
+created with an explicit DRM format modifier; swapchain images get their layout
+when the buffer is bound.
+
+diff --git a/src/asahi/vulkan/hk_image.c b/src/asahi/vulkan/hk_image.c
+index 9a65d09..a042070 100644
+--- a/src/asahi/vulkan/hk_image.c
++++ b/src/asahi/vulkan/hk_image.c
+@@ -14,6 +14,11 @@
+ #include "util/u_math.h"
+ #include "vulkan/vulkan_core.h"
+ 
++#if DETECT_OS_ANDROID
++#include "vulkan/vk_android_native_buffer.h"
++#endif
++#include "vk_android.h"
++
+ #include "agx_bo.h"
+ #include "hk_buffer.h"
+ #include "hk_device.h"
+@@ -860,6 +865,32 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
+ {
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+ 
++   /* A gralloc buffer decides its own layout: treat it as an image created with
++    * that explicit modifier. Removed by the optimizer for non-Android builds.
++    */
++   VkImageCreateInfo gralloc_create_info;
++   VkImageDrmFormatModifierExplicitCreateInfoEXT gralloc_layout;
++   VkSubresourceLayout gralloc_planes[ARRAY_SIZE(image->planes)];
++   if (vk_image_is_android_native_buffer(&image->vk)) {
++      VkResult result =
++         vk_android_get_anb_layout(pCreateInfo, &gralloc_layout, gralloc_planes,
++                                   ARRAY_SIZE(gralloc_planes));
++      if (result != VK_SUCCESS) {
++         vk_image_finish(&image->vk);
++         return result;
++      }
++
++      gralloc_layout.pNext = pCreateInfo->pNext;
++      gralloc_create_info = *pCreateInfo;
++      gralloc_create_info.pNext = &gralloc_layout;
++      gralloc_create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++      pCreateInfo = &gralloc_create_info;
++
++      image->vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++      image->vk.external_handle_types |=
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   }
++
+    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        image->vk.samples > 1) {
+@@ -1035,9 +1066,43 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
+                             pAllocator);
+    }
+ 
++#if DETECT_OS_ANDROID
++   /* Swapchain images import their buffer on bind, without the allocator */
++   dev->vk.dispatch_table.FreeMemory(
++      hk_device_to_handle(dev), image->vk.anb_memory,
++      image->vk.android_deferred_create_info ? NULL : pAllocator);
++   vk_free2(&dev->vk.alloc, pAllocator, image->vk.android_deferred_create_info);
++#endif
++
+    vk_image_finish(&image->vk);
+ }
+ 
++#if DETECT_OS_ANDROID
++/* An image made for a swapchain (VkImageSwapchainCreateInfoKHR) learns its
++ * gralloc buffer, and so its layout, only when it is bound.
++ */
++static VkResult
++hk_image_bind_swapchain_buffer(struct hk_device *dev, struct hk_image *image,
++                               const VkNativeBufferANDROID *buffer)
++{
++   VkImageCreateInfo *deferred = image->vk.android_deferred_create_info;
++   assert(deferred && buffer && buffer->handle);
++
++   VkNativeBufferANDROID chained = *buffer;
++   chained.pNext = deferred->pNext;
++   VkImageCreateInfo info = *deferred;
++   info.pNext = &chained;
++
++   vk_image_finish(&image->vk);
++   VkResult result = hk_image_init(dev, image, &info);
++   image->vk.android_deferred_create_info = deferred;
++   if (result != VK_SUCCESS)
++      return result;
++
++   return vk_android_import_anb(&dev->vk, &info, NULL, &image->vk);
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+                const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+@@ -1056,6 +1121,24 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+    if (!image)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++#if DETECT_OS_ANDROID
++   const VkImageSwapchainCreateInfoKHR *swapchain_info =
++      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
++   if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
++      vk_image_init(&dev->vk, &image->vk, pCreateInfo);
++      result = vk_android_init_deferred_image(&dev->vk, &image->vk, pCreateInfo,
++                                              pAllocator);
++      if (result != VK_SUCCESS) {
++         vk_image_finish(&image->vk);
++         vk_free2(&dev->vk.alloc, pAllocator, image);
++         return result;
++      }
++
++      *pImage = hk_image_to_handle(image);
++      return VK_SUCCESS;
++   }
++#endif
++
+    result = hk_image_init(dev, image, pCreateInfo);
+    if (result != VK_SUCCESS) {
+       vk_free2(&dev->vk.alloc, pAllocator, image);
+@@ -1072,6 +1155,16 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+       }
+    }
+ 
++   if (vk_image_is_android_native_buffer(&image->vk)) {
++      result =
++         vk_android_import_anb(&dev->vk, pCreateInfo, pAllocator, &image->vk);
++      if (result != VK_SUCCESS) {
++         hk_image_finish(dev, image, pAllocator);
++         vk_free2(&dev->vk.alloc, pAllocator, image);
++         return result;
++      }
++   }
++
+    *pImage = hk_image_to_handle(image);
+ 
+    return VK_SUCCESS;
+@@ -1410,6 +1503,21 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
+       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
+       VK_FROM_HANDLE(hk_image, image, pBindInfos[i].image);
+ 
++#if DETECT_OS_ANDROID
++      if (!mem) {
++         VkResult result = hk_image_bind_swapchain_buffer(
++            dev, image,
++            vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID));
++         const VkBindMemoryStatusKHR *status =
++            vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
++         if (status != NULL && status->pResult != NULL)
++            *status->pResult = result;
++         if (result != VK_SUCCESS)
++            return result;
++         continue;
++      }
++#endif
++
+       /* Ignore this struct on Android, we cannot access swapchain structures
+        * there. */
+ #ifdef HK_USE_WSI_PLATFORM
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index 426d024..4efb71a 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -25,6 +25,7 @@
+ #include "util/simple_mtx.h"
+ #include "vulkan/vulkan_core.h"
+ #include "vulkan/wsi/wsi_common.h"
++#include "vk_android.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_physical_device.h"
+ #include "vk_shader_module.h"
+@@ -52,6 +53,9 @@ hk_get_device_extensions(const struct hk_instance *instance,
+                          struct vk_device_extension_table *ext)
+ {
+    *ext = (struct vk_device_extension_table){
++#if DETECT_OS_ANDROID
++      .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
++#endif
+       .KHR_8bit_storage = true,
+       .KHR_16bit_storage = true,
+       .KHR_bind_memory2 = true,

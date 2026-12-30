@@ -1,0 +1,27 @@
+# How it works
+
+Waydroid runs Android in an LXC container on the host's kernel. The image is LineageOS 23.2 for 16 KiB pages, built by
+HLM319 for Asahi Linux. These parts make it work on an iPhone XR:
+
+| Part | Why |
+|---|---|
+| `binder/` | Linux 7.4 removed the C Binder driver. This is that driver as a module. It finds 13 kernel symbols that are not exported through `kallsyms_lookup_name`, whose address the loader passes and the module checks. Loaded only on listed kernel builds, because structures must match exactly |
+| `mesa/` | The image's Mesa supports G13 and later GPUs. Orchard's Mesa supports the A12's G11; here it is built for Android, with `VK_ANDROID_native_buffer` added to Honeykrisp so that apps can use Vulkan |
+| `framework/` | Waydroid's hwcomposer finds app windows by surface names like `TID:<task>#<package>/<window>`. This image does not write them. One method in `services.jar` is changed; the release has only the difference |
+| `hwcshim/` | A library preloaded into hwcomposer, see below |
+| `installer/androidctl` | Installs through Waydroid's overlay directory; the image files stay as they are |
+
+Changed on the phone: `waydroid-init` forces low-RAM mode below 3 GB, and this image's SystemUI crashes in that mode, so
+one letter of the property name is changed. It also does not know the kernel driver's name (`agx`), so the GPU is chosen
+in `waydroid_settings`. Google packages are hidden with whiteouts.
+
+## hwcshim
+
+1. hwcomposer called `IWaydroidTask` while holding its window lock, which could deadlock with system_server and
+   SurfaceFlinger. The calls now run on their own thread.
+2. SurfaceView layers (video, games) get the task of their window, else they would be missing.
+3. Video frames came with a format the compositor cannot import (`9997`). They are described as YV12. Formats the
+   compositor did not announce are shown in red shades instead of [ending it](wlroots-abort.md).
+4. The image's hwcomposer keeps the size it started with. The shim gives Android the new size after a rotation or a full
+   screen toggle, by setting the display mode between two frames and reporting a hotplug. It uses offsets of two exact
+   library builds, checked by build id, and stays off otherwise.

@@ -1,0 +1,35 @@
+# Fails when the newest Orchard kernel is not listed, or its module cannot be built. Run by hand for one release.
+name: kernels
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Orchard release tag, the newest if empty
+        required: false
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the module
+        run: |
+          tag=${RELEASE:-$(gh api repos/OrchardLinux/orchard/releases --jq '[.[].tag_name | select(test("^(v|dev-)[0-9]"))][0]')}
+          [[ $tag =~ ^[A-Za-z0-9._-]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_ENV"
+          binder/build.sh "$tag"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binder-${{ env.tag }}
+          path: |
+            build/binder/${{ env.tag }}/binder_linux.ko
+            build/binder/${{ env.tag }}/build-id
+      - name: Is it listed?
+        run: |
+          grep "^$(cat "build/binder/$tag/build-id")" installer/kernels.txt || { echo "::error::$tag is not in installer/kernels.txt"; exit 1; }

@@ -1,0 +1,100 @@
+#!/bin/bash
+# Make services of the Waydroid container reachable from the Wi-Fi network.
+#   sudo androidnet on                        AirPlay receiver: discovery and its ports
+#   sudo androidnet open|close tcp|udp PORT   one more port, for any other app
+#   sudo androidnet off                       remove everything
+#   androidnet status
+# Nothing is written to disk outside /run: a reboot also turns it off.
+set -eu
+
+BRIDGE=waydroid0 NET=192.168.240.0/24
+# The Wi-Fi interface with a default route, or ANDROIDNET_LAN=name.
+LAN=${ANDROIDNET_LAN:-$(ip -o route show default | grep -o 'dev [^ ]*' | cut -d' ' -f2 | while read -r i; do
+	[ ! -e "/sys/class/net/$i/phy80211" ] || { echo "$i"; break; }; done)}
+AIRPLAY=7000               # "server port" in the app's settings
+DYNAMIC=32768-60999        # Android's ip_local_port_range: audio and video data
+UNIT=androidnet-mdns
+DIR=$(dirname "$(readlink -f "$0")")
+
+root() {
+	[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+	[ -n "$LAN" ] || { echo "no Wi-Fi connection found; ANDROIDNET_LAN=name sets the interface"; exit 1; }
+}
+
+container() { awk '{ ip = $3 } END { print ip }' /var/lib/misc/dnsmasq.$BRIDGE.leases 2>/dev/null; }
+
+rules() {
+	cat <<-EOF
+	table ip androidnet {
+		set tcp_ports { type inet_service; }
+		set udp_ports { type inet_service; }
+		set airplay { type inet_service; }
+		# Hosts that opened an AirPlay connection; only they reach the dynamic ports.
+		set peers { type ipv4_addr; size 64; flags dynamic,timeout; timeout 12h; }
+		chain prerouting {
+			type nat hook prerouting priority dstnat; policy accept;
+			iifname != "$LAN" return
+			meta pkttype != host return
+			ip daddr $NET return
+			tcp dport @airplay update @peers { ip saddr } dnat to $1
+			tcp dport @tcp_ports dnat to $1
+			udp dport @udp_ports dnat to $1
+			udp dport 41641 return comment "Tailscale on the host"
+			ip saddr @peers meta l4proto { tcp, udp } th dport $DYNAMIC dnat to $1
+		}
+	}
+	EOF
+}
+
+table() {
+	nft list table ip androidnet >/dev/null 2>&1 && return
+	local ip; ip=$(container)
+	[[ $ip =~ ^192\.168\.240\.[0-9]+$ ]] || { echo "container address not found: is Android running?"; exit 1; }
+	rules "$ip" | nft -f -
+}
+
+case "${1:-}" in
+rules) rules "${2:-192.168.240.112}" ;;
+on)
+	root
+	nft delete table ip androidnet 2>/dev/null || true
+	table
+	nft add element ip androidnet airplay "{ $AIRPLAY }"
+	systemctl stop $UNIT 2>/dev/null || true
+	# A copy the unprivileged service user can read.
+	install -m 644 "$DIR/mdns-proxy.py" /run/androidnet-mdns.py
+	systemd-run --quiet --collect --unit=$UNIT -p DynamicUser=yes -p Restart=on-failure -p RestartSec=5 \
+		-p ProtectHome=yes -p RestrictAddressFamilies=AF_INET \
+		/usr/bin/python3 -I /run/androidnet-mdns.py $LAN $BRIDGE _airplay._tcp _raop._tcp
+	echo "on: AirPlay port $AIRPLAY on $LAN"
+	;;
+open|close)
+	root
+	[[ ${2:-} =~ ^(tcp|udp)$ && ${3:-} =~ ^[1-9][0-9]{0,4}$ ]] || { echo "usage: androidnet $1 tcp|udp PORT"; exit 1; }
+	case $3 in
+	5555) echo "5555 is adb: full control of Android, refused"; exit 1 ;;
+	22) echo "22 is the phone's own ssh, refused"; exit 1 ;;
+	esac
+	if [ "$1" = open ]; then
+		table
+		nft add element ip androidnet "$2_ports" "{ $3 }"
+	else
+		nft delete element ip androidnet "$2_ports" "{ $3 }"
+	fi
+	echo "$1: $2 $3 on $LAN"
+	;;
+off)
+	[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+	systemctl stop $UNIT 2>/dev/null || true
+	nft delete table ip androidnet 2>/dev/null || true
+	rm -f /run/androidnet-mdns.py
+	echo "off (connections already open end on their own)"
+	;;
+status)
+	echo "discovery: $(systemctl is-active $UNIT || true)"
+	echo "container: $(container)"
+	if [ "$(id -u)" = 0 ]; then nft list table ip androidnet 2>/dev/null || echo "ports: closed"
+	else echo "ports: run with sudo to see"; fi
+	;;
+*) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

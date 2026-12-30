@@ -1,0 +1,4 @@
+# Out-of-tree build of the C binder driver removed from mainline in fd2bc059ed46.
+ccflags-y += -I$(src) -DCONFIG_ANDROID_BINDERFS=1 -DCONFIG_ANDROID_BINDER_IPC=1 -DCONFIG_ANDROID_BINDER_DEVICES='""'
+obj-m := binder_linux.o
+binder_linux-y := binder.o binder_alloc.o binder_netlink.o binderfs.o deps.o

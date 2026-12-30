@@ -1,0 +1,361 @@
+#!/bin/bash
+# Android 16 (Waydroid) on an iPhone XR with Orchard Linux.
+#   sudo androidctl install          install or repair everything, then boot Android (safe to repeat)
+#   sudo androidctl start            load Binder and start the Waydroid service (needed after a reboot)
+#   sudo androidctl stop             stop Android and the service
+#   sudo androidctl autostart on|off run "start" at every boot
+#   sudo androidctl uninstall        remove everything install added
+#   androidctl status                kernel, Binder and Android state; checks the kernel of the next boot too
+set -euo pipefail
+
+SELF=$(readlink -f "$0")
+SRC=$(dirname "$SELF")
+LIB=/usr/local/lib/orchard-waydroid
+BIN=/usr/local/bin
+IMAGES=/etc/waydroid-extra/images
+STATE=/var/lib/waydroid
+CFG=$STATE/waydroid.cfg
+UNIT=/etc/systemd/system/orchard-waydroid.service
+
+# LineageOS 23.2 for 16 KiB pages, built and published by HLM319. Not redistributed here.
+IMAGE_URL=https://github.com/HLM319/waydroid_asahi_patches/releases/download/23.2_2026-05-30
+SYSTEM_SHA=8d5beb8afb75db3a0bfbf5e0e587ea18025da6e82d3025e7b11241ca24262602
+VENDOR_SHA=f828df7dd4d86ec1687725a9d830095e9f4675b72d34ef95f8c079b79ee82fae
+# Stock files of that image which the patches apply to.
+STOCK_SERVICES=c7bba154c73b006cc68cd82be8106e8a95bcf37cfc3ca14def119ad690eccd50
+STOCK_INIT=30e514205679e98c9ea4de92c3b7726d331bc7d342d5d9569b9e26d6453409b3
+STOCK_RC=f0ccfee6f821af70314f1a6005a5151d17ef1005425f158e31df023e108874d2
+
+die() { echo "androidctl: $*" >&2; exit 1; }
+say() { echo "== $*"; }
+
+# --- user session -----------------------------------------------------------------------------------
+
+USER_NAME=${SUDO_USER:-}
+need_user() {
+	[[ -n $USER_NAME && $USER_NAME != root ]] || die "run it through sudo from your own user"
+	USER_ID=$(id -u "$USER_NAME")
+	USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6)
+	as_user=(sudo -u "$USER_NAME" env "HOME=$USER_HOME" "XDG_RUNTIME_DIR=/run/user/$USER_ID"
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$USER_ID/bus" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}")
+}
+
+session_stop() {
+	timeout 60 "${as_user[@]}" waydroid session stop >/dev/null 2>&1 || true
+	"${as_user[@]}" systemctl --user stop android-session 2>/dev/null || true
+	"${as_user[@]}" systemctl --user reset-failed android-session 2>/dev/null || true
+}
+
+# session_start SECONDS: true once Android has booted.
+session_start() {
+	local end=$((SECONDS + $1))
+	"${as_user[@]}" systemd-run --user --quiet --collect --unit=android-session \
+		-E WAYLAND_DISPLAY -E XDG_RUNTIME_DIR waydroid session start
+	while ((SECONDS < end)); do
+		sleep 3
+		[[ $(timeout 5 "${as_user[@]}" waydroid prop get sys.boot_completed 2>/dev/null || true) != 1 ]] || return 0
+	done
+	return 1
+}
+
+android() { timeout 20 waydroid shell -- "$@"; }
+
+# --- kernel and Binder ------------------------------------------------------------------------------
+
+# Build id of the running kernel, or of the kernel image given. The kernel's own note is the last one:
+# images also contain the notes of the vDSOs.
+kernel_id() {
+	python3 -I - "${1:-/sys/kernel/notes}" <<'PY'
+import gzip, re, sys
+data = open(sys.argv[1], "rb").read()
+if data[:2] == b"\x1f\x8b":
+    data = gzip.decompress(data)
+notes = [data[m.end():m.end() + 20].hex() for m in re.finditer(rb"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0", data)]
+print(notes[-1] if notes else "unknown")
+PY
+}
+
+kernels_file() { if [[ -f $LIB/kernels.txt ]]; then echo "$LIB/kernels.txt"; else echo "$SRC/kernels.txt"; fi; }
+supported() { grep -q "^$1\b" "${2:-$(kernels_file)}"; }
+
+load_binder() {
+	if grep -qw binder /proc/filesystems; then say "Binder: already present"; return; fi
+	local id addr
+	id=$(kernel_id)
+	supported "$id" || die "kernel build $id is not supported by this release: see docs/troubleshooting.md, \"After a kernel update\""
+	addr=$(awk '$3 == "kallsyms_lookup_name" { print $1; exit }' /proc/kallsyms)
+	[[ $addr =~ ^[0-9a-f]{16}$ && $addr != 0000000000000000 ]] || die "cannot read kernel symbol addresses"
+	insmod "$LIB/binder_linux.ko" "kallsyms=0x$addr"
+	grep -qw binder /proc/filesystems || die "Binder did not register"
+	say "Binder: loaded"
+}
+
+# --- install steps ----------------------------------------------------------------------------------
+
+check_files() { (cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || die "release files are damaged"; }
+
+install_files() {
+	say "Files to $LIB"
+	if [[ $SRC != "$LIB" ]]; then
+		rm -rf "$LIB.new"
+		mkdir -p "$LIB.new"
+		(cd "$SRC" && cut -c67- SHA256SUMS | tar -cf - -T - SHA256SUMS) | tar -xf - --no-same-owner -C "$LIB.new"
+		chown -R root:root "$LIB.new"
+		rm -rf "$LIB"
+		mv "$LIB.new" "$LIB"
+	fi
+	mkdir -p "$BIN"
+	local f
+	for f in androidctl androidnet android-fullscreen; do ln -sfn "$LIB/$f" "$BIN/$f"; done
+}
+
+# One image, streamed: checked while it is unpacked, so the archive needs no space of its own.
+# ANDROID_IMAGES=DIR uses archives downloaded before.
+fetch_image() {
+	local name=$1 want=$2 out=$IMAGES/$1.img archive=$1.img.tar.zst sum
+	[[ -s $out && -f $out.sha256 && $(<"$out.sha256") == "$want" ]] && { say "$name image: present"; return; }
+	say "$name image: downloading and unpacking"
+	sum=$(mktemp)
+	if [[ -n ${ANDROID_IMAGES:-} ]]; then cat "$ANDROID_IMAGES/$archive"
+	else curl -fL --retry 3 --progress-bar "$IMAGE_URL/$archive"; fi |
+		tee >(sha256sum | cut -d' ' -f1 > "$sum") | tar --zstd -xOf - "$name.img" > "$out.part" ||
+		{ rm -f "$out.part" "$sum"; die "$archive: download or unpacking failed"; }
+	for _ in {1..50}; do [[ -s $sum ]] && break; sleep 0.1; done
+	[[ $(<"$sum") == "$want" ]] || { rm -f "$out.part" "$sum"; die "$archive: checksum does not match"; }
+	rm -f "$sum"
+	mv "$out.part" "$out"
+	echo "$want" > "$out.sha256"
+}
+
+# stock IMAGE PATH SHA256 DESTINATION: a file out of the unmodified image.
+stock() {
+	debugfs -R "dump $2 $4" "$IMAGES/$1.img" 2>/dev/null
+	[[ $(sha256sum "$4" | cut -d' ' -f1) == "$3" ]] || die "$2 in the image is not the expected one"
+}
+
+# Android sees these instead of the image's files; the images are not changed.
+install_overlay() {
+	local o=$STATE/overlay t; t=$(mktemp -d)
+	say "Mesa for the A12, window fixes"
+	mkdir -p "$o/vendor"
+	tar --zstd -xf "$LIB/mesa-overlay.tar.zst" --no-same-owner -C "$o"
+	install -Dm644 "$LIB/libhwcshim.so" "$o/vendor/lib64/libhwcshim.so"
+
+	# Window surfaces get the task id Waydroid's hwcomposer looks for (framework/).
+	stock system /system/framework/services.jar $STOCK_SERVICES "$t/services.jar"
+	debugfs -R "dump /system/framework/services.jar.prof $t/services.jar.prof" "$IMAGES/system.img" 2>/dev/null
+	mkdir -p "$o/system/framework"
+	local f
+	for f in services.jar services.jar.prof; do
+		zstd -dqf --long=27 --patch-from="$t/$f" "$LIB/$f.patch" -o "$t/new"
+		install -m644 "$t/new" "$o/system/framework/$f"
+		rm -f "$t/new"
+	done
+
+	# waydroid-init forces ro.config.low_ram below 3 GB, and SystemUI of this image crashes with it:
+	# one letter changed, so that it sets a property nobody reads.
+	stock vendor /bin/waydroid-init $STOCK_INIT "$t/waydroid-init"
+	python3 -I - "$t/waydroid-init" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+assert b.count(b"ro.config.low_ra") == 1
+i = b.index(b"ro.config.low_ra")
+b[i + 14] = ord("x")
+open(sys.argv[1], "wb").write(b)
+PY
+	install -Dm755 "$t/waydroid-init" "$o/vendor/bin/waydroid-init"
+
+	# hwcomposer starts with the shim.
+	stock system /system/etc/init/init.waydroid.rc $STOCK_RC "$t/rc"
+	awk '{ print } /^service vendor.hwcomposer-2-1 / { on = 1 }
+		on && /task_profiles/ { print "    setenv LD_PRELOAD /vendor/lib64/libhwcshim.so"; on = 0 }' "$t/rc" > "$t/rc.new"
+	grep -q LD_PRELOAD "$t/rc.new" || die "init.waydroid.rc could not be changed"
+	install -Dm644 "$t/rc.new" "$o/system/etc/init/init.waydroid.rc"
+	rm -rf "$t"
+
+	say "Hiding Google and unused packages"
+	while read -r f; do
+		[[ -n $f && $f != \#* ]] || continue
+		mkdir -p "$(dirname "$o/system/$f")"
+		[[ -c $o/system/$f ]] || mknod "$o/system/$f" c 0 0
+	done < "$LIB/hidden-packages.txt"
+}
+
+write_config() {
+	python3 -I - "$CFG" "$LIB/properties.txt" <<'PY'
+import configparser, sys
+c = configparser.RawConfigParser()
+c.optionxform = str
+c.read(sys.argv[1])
+if not c.has_section("properties"):
+    c.add_section("properties")
+for line in open(sys.argv[2]):
+    line = line.strip()
+    if line and not line.startswith("#"):
+        k, v = line.split("=", 1)
+        c["properties"][k] = v
+with open(sys.argv[1], "w") as f:
+    c.write(f)
+PY
+	waydroid upgrade --offline
+}
+
+# Android's /data. waydroid-init reads the GPU choice here: it does not know this kernel's driver
+# ("agx") and would render in software. The adb key is added only if the user has one.
+prepare_data() {
+	local data=$USER_HOME/.local/share/waydroid/data
+	sudo -u "$USER_NAME" mkdir -p "$data"
+	install -d -o 1000 -g 9998 -m 1771 "$data/misc"
+	if [[ -f $USER_HOME/.android/adbkey.pub ]]; then
+		install -d -o 1000 -g 2000 -m 2750 "$data/misc/adb"
+		install -o 1000 -g 2000 -m 640 "$USER_HOME/.android/adbkey.pub" "$data/misc/adb/adb_keys"
+	fi
+	printf '%s\n' ro.hardware.egl=mesa ro.hardware.gralloc=minigbm_gbm_mesa ro.hardware.vulkan=asahi > "$data/misc/waydroid_settings"
+	chown 0:1000 "$data/misc/waydroid_settings"
+	chmod 660 "$data/misc/waydroid_settings"
+}
+
+# Kept in Android's data. The setup wizard and the lock screen would cover the app windows.
+android_settings() {
+	say "Android settings"
+	android pm disable-user --user 0 org.lineageos.setupwizard >/dev/null || true
+	android settings put secure user_setup_complete 1
+	android settings put global device_provisioned 1
+	android locksettings set-disabled true >/dev/null || true
+	android settings put global force_resizable_activities 0
+	local s
+	for s in window_animation_scale transition_animation_scale animator_duration_scale; do
+		android settings put global $s 0.5
+	done
+}
+
+# Launcher entry, and full screen for Android windows in labwc.
+desktop() {
+	local rc=$USER_HOME/.config/labwc/rc.xml apps=$USER_HOME/.local/share/applications
+	sudo -u "$USER_NAME" mkdir -p "$apps"
+	install -o "$USER_NAME" -g "$(id -g "$USER_NAME")" -m644 "$LIB/android-fullscreen.desktop" "$apps/android-fullscreen.desktop"
+	[[ -f $rc ]] || { say "No labwc configuration: Android windows will not open in full screen by themselves"; return; }
+	sudo -u "$USER_NAME" python3 -I "$LIB/labwc-rule.py" add "$rc" || { say "labwc configuration left as it is"; return; }
+	pkill -HUP -u "$USER_ID" -x labwc || true
+}
+
+cmd_install() {
+	need_user
+	check_files
+	local id; id=$(kernel_id)
+	supported "$id" "$SRC/kernels.txt" || die "kernel build $id is not supported by this release: see docs/troubleshooting.md, \"After a kernel update\""
+	[[ -s $IMAGES/system.img ]] || (($(df --output=avail -m /etc | tail -1) > 5500)) || die "less than 5.5 GB free on /"
+
+	say "Packages"
+	pacman -S --needed --noconfirm waydroid android-tools e2fsprogs zstd curl
+	systemctl is-active -q waydroid-container.service && { say "Stopping Android"; session_stop; systemctl stop waydroid-container.service; }
+
+	install_files
+	load_binder
+	mkdir -p "$IMAGES"
+	fetch_image system $SYSTEM_SHA
+	fetch_image vendor $VENDOR_SHA
+	[[ -s $CFG ]] || waydroid init
+	install_overlay
+	say "Properties"
+	write_config
+	prepare_data
+	desktop
+
+	say "Starting Android; the first boot recompiles system code, up to 3 minutes"
+	systemctl start waydroid-container.service
+	session_start 240 || die "Android did not boot; see docs/troubleshooting.md"
+	android_settings
+	say "Restarting Android with these settings"
+	session_stop
+	session_start 120 || die "Android did not boot the second time; see docs/troubleshooting.md"
+	grep -qs libhwcshim /proc/"$(pgrep -f 'composer@2.1-service' | head -1)"/maps || say "WARNING: the window fixes are not loaded"
+	[[ $("${as_user[@]}" waydroid prop get ro.config.low_ram) != true ]] || say "WARNING: low-RAM mode is on, SystemUI may crash"
+	say "Done. Open an Android app from the launcher, or run: waydroid show-full-ui"
+	say "After a reboot run 'sudo androidctl start', or once: 'sudo androidctl autostart on'"
+}
+
+cmd_start() {
+	load_binder
+	systemctl start waydroid-container.service
+	say "Ready: opening an Android app starts Android"
+}
+
+cmd_stop() {
+	need_user
+	session_stop
+	systemctl stop waydroid-container.service
+}
+
+cmd_autostart() {
+	case ${1:-} in
+	on)
+		cat > "$UNIT" <<-EOF2
+		[Unit]
+		Description=Binder and Waydroid container service for Android
+		After=network.target
+
+		[Service]
+		Type=oneshot
+		RemainAfterExit=yes
+		ExecStart=$LIB/androidctl start
+
+		[Install]
+		WantedBy=multi-user.target
+		EOF2
+		systemctl daemon-reload
+		systemctl enable orchard-waydroid.service
+		;;
+	off)
+		systemctl disable orchard-waydroid.service 2>/dev/null || true
+		rm -f "$UNIT"
+		systemctl daemon-reload
+		;;
+	*) die "autostart on|off" ;;
+	esac
+}
+
+cmd_status() {
+	local id next image
+	image=/usr/lib/modules/$(uname -r)/vmlinuz
+	id=$(kernel_id)
+	echo "kernel:       $(uname -r), build $id, $(supported "$id" && echo supported || echo "NOT supported by this release")"
+	if [[ -r $image ]] && next=$(kernel_id "$image") && [[ $next != "$id" ]]; then
+		echo "next boot:    build $next, $(supported "$next" && echo supported || echo "NOT supported: update orchard-waydroid before rebooting")"
+	fi
+	echo "Binder:       $(grep -qw binder /proc/filesystems && echo loaded || echo "not loaded")"
+	echo "service:      $(systemctl is-active waydroid-container.service || true)"
+	echo "autostart:    $(systemctl is-enabled orchard-waydroid.service 2>/dev/null || true)"
+	echo "window fixes: $(grep -qs libhwcshim /proc/"$(pgrep -f 'composer@2.1-service' | head -1)"/maps && echo loaded || echo "not seen (Android stopped, or run with sudo)")"
+	command -v waydroid >/dev/null && waydroid status || true
+}
+
+cmd_uninstall() {
+	need_user
+	local a
+	"$LIB/androidnet" off 2>/dev/null || true
+	cmd_stop || true
+	cmd_autostart off
+	mountpoint -q /dev/binderfs && umount /dev/binderfs || true
+	rm -f /dev/{anbox-,}{binder,vndbinder,hwbinder}
+	sudo -u "$USER_NAME" python3 -I "$LIB/labwc-rule.py" remove "$USER_HOME/.config/labwc/rc.xml" && pkill -HUP -u "$USER_ID" -x labwc || true
+	rm -f "$USER_HOME/.local/share/applications/android-fullscreen.desktop"
+	pacman -Rns --noconfirm waydroid || true
+	rm -rf "$STATE"
+	rm -f "$IMAGES"/{system,vendor}.img{,.sha256}
+	rmdir "$IMAGES" /etc/waydroid-extra 2>/dev/null || true
+	rm -f "$BIN"/{androidctl,androidnet,android-fullscreen}
+	rm -rf "$LIB"
+	read -rp "Delete Android's apps and user data in $USER_HOME/.local/share/waydroid? [y/N] " a || a=n
+	[[ $a == [yY] ]] && rm -rf "$USER_HOME/.local/share/waydroid"
+	say "Removed. The Binder module stays in memory until the next reboot."
+}
+
+case ${1:-} in
+status) cmd_status ;;
+install | start | stop | autostart | uninstall)
+	[[ $EUID == 0 ]] || die "needs root: sudo androidctl $*"
+	"cmd_$1" "${@:2}"
+	;;
+*) sed -n '2,9s/^# \{0,1\}//p' "$SELF"; exit 2 ;;
+esac

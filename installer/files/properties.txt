@@ -1,0 +1,15 @@
+# Written to [properties] in /var/lib/waydroid/waydroid.cfg by androidctl.
+
+# One Wayland window per Android app.
+persist.waydroid.multi_windows=true
+# HWUI cannot use Vulkan here: it wants two queues, the driver has one. Apps can.
+debug.hwui.renderer=skiagl
+debug.renderengine.backend=skiaglthreaded
+# Smaller Java heaps for a 3 GB phone.
+dalvik.vm.heapstartsize=8m
+dalvik.vm.heapgrowthlimit=128m
+dalvik.vm.heapsize=256m
+ro.config.low_ram=false
+ro.setupwizard.mode=DISABLED
+# Until the device counts as set up, trade-in mode closes every adb shell.
+persist.adb.tradeinmode=-1

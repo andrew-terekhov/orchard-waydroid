@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Android Fullscreen
+Name[ru]=Android во весь экран
+Comment=Toggle full screen for Android windows (also Super+F)
+Exec=/usr/local/bin/android-fullscreen toggle
+Icon=view-fullscreen
+Terminal=false
+Categories=Utility;
