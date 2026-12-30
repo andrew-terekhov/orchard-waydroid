@@ -34,7 +34,7 @@ The part that does this checks the exact builds of two libraries and stays off f
 
 ## Going back to 0.1.0-alpha
 
-Its installer does not know three changes of 0.1.1-alpha. Undo them, then run `sudo ./androidctl install` from the old
+Its installer does not know three changes of the later releases. Undo them, then run `sudo ./androidctl install` from the old
 release:
 
 ```sh

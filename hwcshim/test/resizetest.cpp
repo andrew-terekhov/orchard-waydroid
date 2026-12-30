@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 struct Iface; struct Msg { const char *name, *sig; const Iface **types; };
 struct Iface { const char *name; int version, nreq; const Msg *req; int nev; const Msg *ev; };
@@ -43,6 +44,17 @@ static int attributes(void *, int, uint32_t, const uint32_t *a, int32_t *v) {
 }
 static int zero() { return 0; }
 static void on_hotplug(void *data, uint64_t id, int32_t state) { hotplugs++; hot_data = data; hot_id = id; hot_state = state; }
+
+// Stands in for the device's get_buffer_metadata, which hwcomposer calls right before it looks the buffer up.
+struct Meta { int w, h, stride, format; };
+static int cached_width;
+static Meta metadata(char *d, void *) {
+    auto &m = *(std::unordered_map<void *, char *> *)(d + 0x350);
+    cached_width = m.empty() ? 0 : at<int>(m.begin()->second, 0x10);
+    return {1, 1, 1, 1};  // never what is cached: hwcomposer drops the entry and asks for a new buffer
+}
+struct NoBuffer { void *p; ~NoBuffer() {} };  // returned like the unique_ptr of create_buffer
+static NoBuffer no_buffer(char *, void *, void *) { return {nullptr}; }
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -127,6 +139,24 @@ int main() {
     ok("layer with a closed descriptor is left out, fence closed", apply(nullptr, layer, 0, nullptr) == -1 && fcntl(fence, F_GETFD) == -1);
     h[3] = 0; at<int>(layer, 0x50) = -1; handle_free(h);
     ok("layer with a freed buffer is left out", apply(nullptr, layer, 0, nullptr) == -1);
+    // The same address with another dma-buf behind it must not find the old Wayland buffer.
+    {
+        static char dev2[0x200]; at<void *>(dev2, 0x108) = disp; at<void *>(dev2, 0x110) = (void *)metadata; at<void *>(dev2, 0x118) = (void *)no_buffer;
+        auto &m = *new (disp + 0x350) std::unordered_map<void *, char *>;
+        auto &wins = *new (disp + 0x178) std::map<std::string, char *>;
+        static char win[0x100]; wins["7"] = win;
+        int one = open("/data/one", O_RDWR | O_CREAT, 0600), two = open("/data/two", O_RDWR | O_CREAT, 0600);
+        int *b = handle_new(1, 0); b[3] = one; at<void *>(layer, 0x10) = b; at<int>(layer, 0x50) = -1;
+        auto cache = [&] { char *e = (char *)calloc(1, 0x38); at<void *>(e, 0) = make(vp_if); at<void *>(e, 8) = b; at<int>(e, 0x10) = 828; at<void *>(win, 0xb8) = e; m[b] = e; return e; };
+        auto run = [&] { cached_width = 0; return apply(dev2, layer, 0, nullptr) == -1; };
+        ok("buffer seen for the first time", run() && cached_width == 0);
+        char *e = cache(); ok("the same buffer again: hwcomposer's entry is used", run() && cached_width == 828 && at<void *>(win, 0xb8) == e);
+        ok("hwcomposer removes an entry that does not fit", m.empty());
+        cache(); b[3] = two; ok("another buffer at the same address: the entry is dropped", run() && cached_width == -1 && m.empty());
+        ok("the window forgets it too", at<void *>(win, 0xb8) == nullptr);
+        cache(); ok("and only once", run() && cached_width == 828);
+        wins.clear(); memset(disp + 0x178, 0, 0x18); memset(disp + 0x350, 0, 0x28); sent();
+    }
     // The launcher shows: only the app that was visible loses its window. Null windows in the real container.
     struct Str { uint64_t cap, size; const char *data; };
     auto str = [](const char *t) { return Str{(strlen(t) + 1) | 1, strlen(t), strdup(t)}; };

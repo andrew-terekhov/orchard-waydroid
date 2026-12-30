@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2-alpha (2026-12-30)
+
+- Fix flicker: pictures from minutes ago flashed up between new frames in apps and in Android's launcher, mostly after full
+  screen was toggled.
+
 ## 0.1.1-alpha (2026-12-30)
 
 - Several apps can have windows at once; opening an app no longer closes the window of the previous one.

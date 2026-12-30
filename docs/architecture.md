@@ -36,3 +36,6 @@ Android 16; two of them are corrected. Google packages are hidden with whiteouts
    mixes up apps while one opens over another. The shim decides which app a frame belongs to and which window goes.
 7. A thread watches `waydroid.nav` and presses `XF86TaskPane` or `XF86LaunchF` on a virtual keyboard over its own Wayland
    connection. labwc's key bindings open the window overview or the home screen.
+8. hwcomposer finds the Wayland buffer it made for an Android buffer by the address of its handle. After a size change new
+   buffers often get the addresses of freed ones, and old pictures showed up between new frames. The shim compares the
+   dma-buf behind the handle too and makes hwcomposer replace a wrong entry.

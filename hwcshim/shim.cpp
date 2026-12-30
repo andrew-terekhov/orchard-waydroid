@@ -23,6 +23,9 @@
 // 7. The navigation buttons of Android's launcher (framework/launcher.py) set waydroid.nav. Overview and Home are passed on to
 //    the compositor as key presses for its own window overview and home screen (installer/files/labwc-rule.py binds them). An app
 //    left with Home keeps its window, with a picture of its last frame.
+// 8. hwcomposer finds the Wayland buffer it made for an Android buffer by the address of its handle. Android frees buffers and new
+//    ones get the same addresses, so frames from minutes ago flashed up between the new ones. Here the dma-buf behind the handle
+//    is compared too, and a wrong entry is marked so that hwcomposer replaces it. Same build check as 4, for hwcomposer only.
 // It also logs why the Wayland connection died (hwcomposer aborts without saying). With the property
 // persist.waydroid.hwcshim_debug=1 the whole Wayland exchange goes to /data/misc/hwcshim.log.
 #include <android/log.h>
@@ -52,6 +55,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #define LOG(f, ...) (__android_log_print(ANDROID_LOG_INFO, "hwcshim", f __VA_OPT__(,) __VA_ARGS__), dprintf(2, "hwcshim: " f "\n" __VA_OPT__(,) __VA_ARGS__))
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -277,12 +281,16 @@ EXPORT int native_handle_delete(handles::Handle *h) {
 
 struct HwcLayer { int32_t type; uint32_t hints, flags; const handles::Handle *handle; char opaque[0x38]; int acquire_fence, release_fence; };
 static_assert(offsetof(HwcLayer, handle) == 0x10 && offsetof(HwcLayer, acquire_fence) == 0x50);
+static void drop_stale_buffer(void *device, const handles::Handle *h);
 #define APPLY "_Z25apply_hwc_layer_to_windowP30waydroid_hwc_composer_device_1P11hwc_layer_1mP6window"
 EXPORT int apply_layer(void *device, HwcLayer *layer, size_t index, void *window) asm(APPLY);
 int apply_layer(void *device, HwcLayer *layer, size_t index, void *window) {
     static auto real = (int (*)(void *, HwcLayer *, size_t, void *))next_sym("hwcomposer.waydroid.so", APPLY);
     const char *why = handles::problem(layer->handle);
-    if (!why) return real(device, layer, index, window);
+    if (!why) {
+        drop_stale_buffer(device, layer->handle);
+        return real(device, layer, index, window);
+    }
     static unsigned skipped;
     if (skipped++ < 20 || skipped % 1000 == 0) LOG("layer %zu (type %d) has %s, left out; %u so far", index, layer->type, why, skipped);
     // As hwcomposer does with a layer it cannot show.
@@ -345,6 +353,7 @@ constexpr char kHwc[] = "hwcomposer.waydroid.so", kAdapter[] = "libhwc2on1adapte
 enum { D_TOUCH = 0x50, D_TOUCH_FD = 0xf0, D_WIDTH = 0x2b0, D_HEIGHT = 0x2b4 };
 enum { W_DISPLAY = 0, W_XDG_SURFACE = 0x10, W_BACKGROUND = 0x20, W_VIEWPORT = 0x30 };
 enum { A_MUTEX = 0x120, P_ID = 0, P_ADAPTER = 8, P_HWC1_ID = 0x78, P_CONFIGS = 0x80 };
+constexpr char kHwcBuild[] = "650a56ddec4cf912fb7a9c83c8251058";
 constexpr char kTouch[] = "/dev/input/wl_touch_events";
 
 struct Top { void *window; bool ime; };
@@ -388,7 +397,7 @@ static bool enabled() {
     static bool on = [] {
         char v[PROP_VALUE_MAX] = "";
         __system_property_get("persist.waydroid.hwcshim_resize", v);
-        bool ok = v[0] != '0' && build_id(kHwc, "650a56ddec4cf912fb7a9c83c8251058") && build_id(kAdapter, "4031d87b915285e7cbd19189dd7a453b");
+        bool ok = v[0] != '0' && build_id(kHwc, kHwcBuild) && build_id(kAdapter, "4031d87b915285e7cbd19189dd7a453b");
         LOG("following the window size: %s", ok ? "on" : "off");
         return ok;
     }();
@@ -497,6 +506,30 @@ static void toplevel_request(void *top, uint32_t opcode, const char *text) {
     pthread_mutex_unlock(&m);
 }
 }  // namespace resize
+
+// Only SurfaceFlinger's composer thread is here, as for hwcomposer's own map.
+static void drop_stale_buffer(void *device, const handles::Handle *h) {
+    enum { DEVICE_DISPLAY = 0x108, D_WINDOWS = 0x178, D_BUFFERS = 0x350, W_LAST_BUFFER = 0xb8 };
+    struct Buffer { void *wl_buffer; const handles::Handle *handle; int width, height, stride, format; };
+    static bool known = resize::build_id(resize::kHwc, resize::kHwcBuild);
+    struct stat st;
+    if (!known || h->fds < 1 || fstat(h->data[0], &st)) return;
+    static auto *inodes = new std::unordered_map<const handles::Handle *, ino_t>;
+    if (inodes->size() > 4096) inodes->clear();  // costs every buffer in use one new wl_buffer
+    auto [seen, is_new] = inodes->try_emplace(h, st.st_ino);
+    if (!is_new && seen->second == st.st_ino) return;
+    seen->second = st.st_ino;
+    char *display = resize::at<char *>(device, DEVICE_DISPLAY);
+    auto &buffers = *(std::unordered_map<const handles::Handle *, Buffer *> *)(display + D_BUFFERS);
+    auto it = buffers.find(h);
+    if (it == buffers.end() || !it->second) return;
+    // hwcomposer deletes an entry of another size and makes a new one. A window may still point to it for its picture.
+    it->second->width = -1;
+    for (auto &[task, window] : *(std::map<std::string, char *> *)(display + D_WINDOWS))
+        if (window && resize::at<Buffer *>(window, W_LAST_BUFFER) == it->second) resize::at<Buffer *>(window, W_LAST_BUFFER) = nullptr;
+    static unsigned dropped;
+    if (dropped++ < 20 || dropped % 1000 == 0) LOG("a new buffer has the address of an old one, %u so far", dropped);
+}
 
 namespace single {
 struct LayerInfo { int type; Str app, task, component; };  // type 0: named "TID:...", 1: other name, 2: no name

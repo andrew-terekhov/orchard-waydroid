@@ -13,7 +13,7 @@ tools/add-kernel.sh v0.4.6                    # build/binder_linux.ko
 mesa/build.sh                                 # build/mesa-overlay.tar.zst
 framework/build.sh build/images/system.img    # build/services.jar*.patch, build/Launcher3QuickStep.apk.patch
 hwcshim/build.sh                              # build/libhwcshim.so
-tools/make-release.sh 0.1.1-alpha             # dist/
+tools/make-release.sh 0.1.2-alpha             # dist/
 ```
 
 ## A new kernel
